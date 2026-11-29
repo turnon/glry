@@ -56,6 +56,22 @@ func writePNG(t *testing.T, path string, c color.Color) {
 	}
 }
 
+// insertIndexed adds an image row to db, adding the image's dir first.
+func insertIndexed(t *testing.T, db *sql.DB, name, dir, digest, vector string) {
+	t.Helper()
+	if _, err := db.Exec(`insert into dirs(path) values (?) on conflict(path) do nothing`, dir); err != nil {
+		t.Fatal(err)
+	}
+	var dirID int64
+	if err := db.QueryRow(`select id from dirs where path = ?`, dir).Scan(&dirID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`insert into images(name, dir_id, digest, vector) values (?, ?, ?, ?)`,
+		name, dirID, digest, vector); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // indexColor gives each image a distinct color, so that tests can tell them
 // apart.
 func indexColor(i int) color.Color {
@@ -187,10 +203,7 @@ func TestSQLiteSearchFiltersScopeInSQL(t *testing.T) {
 		}
 		vector := make([]float32, VectorDims)
 		vector[0] = 1 - float32(i)/100
-		if _, err := db.Exec(`insert into images(name, dir, digest, vector) values (?, ?, ?, ?)`,
-			fmt.Sprintf("a%d.png", i), imageDir, "digest", SQLite{}.vectorJSON(vector)); err != nil {
-			t.Fatal(err)
-		}
+		insertIndexed(t, db, fmt.Sprintf("a%d.png", i), imageDir, "digest", SQLite{}.vectorJSON(vector))
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -263,10 +276,7 @@ func TestSQLiteSearchScopePastKNearest(t *testing.T) {
 		}
 		vector := make([]float32, VectorDims)
 		vector[0] = 1 - float32(i)/100
-		if _, err := db.Exec(`insert into images(name, dir, digest, vector) values (?, ?, ?, ?)`,
-			fmt.Sprintf("a%02d.png", i), imageDir, "digest", SQLite{}.vectorJSON(vector)); err != nil {
-			t.Fatal(err)
-		}
+		insertIndexed(t, db, fmt.Sprintf("a%02d.png", i), imageDir, "digest", SQLite{}.vectorJSON(vector))
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -333,10 +343,7 @@ func TestSQLiteSearchWideScopePastKNearest(t *testing.T) {
 		}
 		vector := make([]float32, VectorDims)
 		vector[0] = 1 - float32(i)/400
-		if _, err := db.Exec(`insert into images(name, dir, digest, vector) values (?, ?, ?, ?)`,
-			fmt.Sprintf("a%03d.png", i), imageDir, "digest", SQLite{}.vectorJSON(vector)); err != nil {
-			t.Fatal(err)
-		}
+		insertIndexed(t, db, fmt.Sprintf("a%03d.png", i), imageDir, "digest", SQLite{}.vectorJSON(vector))
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -379,10 +386,7 @@ func TestSQLiteSearchScopeMatchesNothing(t *testing.T) {
 	}
 	vector := make([]float32, VectorDims)
 	vector[0] = 1
-	if _, err := db.Exec(`insert into images(name, dir, digest, vector) values (?, ?, ?, ?)`,
-		"a.png", filepath.Join(dir, "A"), "digest", SQLite{}.vectorJSON(vector)); err != nil {
-		t.Fatal(err)
-	}
+	insertIndexed(t, db, "a.png", filepath.Join(dir, "A"), "digest", SQLite{}.vectorJSON(vector))
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -420,11 +424,7 @@ func TestSQLiteSearchPagesResults(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		vector := make([]float32, VectorDims)
 		vector[0] = 1 - float32(i)/1000
-		_, err := db.Exec(`insert into images(name, dir, digest, vector) values (?, ?, ?, ?)`,
-			fmt.Sprintf("a%02d.png", i), imageDir, "digest", SQLite{}.vectorJSON(vector))
-		if err != nil {
-			t.Fatal(err)
-		}
+		insertIndexed(t, db, fmt.Sprintf("a%02d.png", i), imageDir, "digest", SQLite{}.vectorJSON(vector))
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -480,10 +480,7 @@ func TestSQLiteSearchEmbedsQueryImage(t *testing.T) {
 	imageDir := filepath.Join(dir, "Images")
 	vector := make([]float32, VectorDims)
 	vector[0] = 1
-	if _, err := db.Exec(`insert into images(name, dir, digest, vector) values (?, ?, ?, ?)`,
-		"found.png", imageDir, "digest", SQLite{}.vectorJSON(vector)); err != nil {
-		t.Fatal(err)
-	}
+	insertIndexed(t, db, "found.png", imageDir, "digest", SQLite{}.vectorJSON(vector))
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}

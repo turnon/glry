@@ -47,8 +47,16 @@ func insertIndexedPaths(t *testing.T, dbPath string, paths ...string) {
 	vector := make([]float32, searcher.VectorDims)
 	vector[0] = 1
 	for _, path := range paths {
-		if _, err := db.Exec(`insert into images(name, dir, digest, vector) values (?, ?, ?, ?)`,
-			filepath.Base(path), filepath.Dir(path), path, vectorJSON(vector)); err != nil {
+		dir := filepath.Dir(path)
+		if _, err := db.Exec(`insert into dirs(path) values (?) on conflict(path) do nothing`, dir); err != nil {
+			t.Fatal(err)
+		}
+		var dirID int64
+		if err := db.QueryRow(`select id from dirs where path = ?`, dir).Scan(&dirID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`insert into images(name, dir_id, digest, vector) values (?, ?, ?, ?)`,
+			filepath.Base(path), dirID, path, vectorJSON(vector)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,7 +70,7 @@ func indexedPaths(t *testing.T, dbPath string) []string {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	rows, err := db.Query(`select dir, name from images`)
+	rows, err := db.Query(`select d.path, i.name from images i join dirs d on d.id = i.dir_id`)
 	if err != nil {
 		t.Fatal(err)
 	}

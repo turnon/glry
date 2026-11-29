@@ -122,7 +122,7 @@ func TestIndexFromAppEmbedsFolderRecursively(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	rows, err := db.Query(`select name, dir, digest from images order by dir, name`)
+	rows, err := db.Query(`select i.name, d.path, i.digest from images i join dirs d on d.id = i.dir_id order by d.path, i.name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func TestIndexFromAppCopiesAndSkipsKnownImages(t *testing.T) {
 		t.Errorf("the database holds %d images, want 2", count)
 	}
 	var vectors []string
-	rows, err := db.Query(`select vec_to_json(vector) from images order by dir`)
+	rows, err := db.Query(`select vec_to_json(vector) from images order by id`)
 	if err != nil {
 		t.Fatal(err)
 	}

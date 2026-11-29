@@ -30,24 +30,29 @@ const (
 	sqliteMaxK = 4096
 	// sqliteScopeDirs is how many dirs a scope may hold for its filter to
 	// be pushed into the KNN query, where each one costs a pass over the
-	// dir column. Wider scopes narrow the nearest rows instead.
+	// dir_id column. Wider scopes narrow the nearest rows instead.
 	sqliteScopeDirs = 16
 	// sqliteBusyTimeout is how long a connection waits for another one's
 	// lock before it gives up, in milliseconds.
 	sqliteBusyTimeout = 5000
 )
 
-// sqliteSchema creates the images table on a new database. The id column
-// auto-increments, so an indexer can insert name, dir, digest and vector
-// alone.
-var sqliteSchema = fmt.Sprintf(`
-create virtual table if not exists images using vec0(
-	id integer primary key,
-	name text,
-	dir text,
-	digest text,
-	vector float[%d]
-)`, VectorDims)
+// sqliteSchema creates the dirs and images tables on a new database. The id
+// columns auto-increment, so an indexer can insert a dir's path and an
+// image's name, dir_id, digest and vector alone.
+var sqliteSchema = []string{
+	`create table if not exists dirs (
+		id integer primary key,
+		path text not null unique
+	)`,
+	fmt.Sprintf(`create virtual table if not exists images using vec0(
+		id integer primary key,
+		name text,
+		dir_id integer,
+		digest text,
+		vector float[%d]
+	)`, VectorDims),
+}
 
 // SQLite is the sqlite search way: it keeps image embeddings in Path and
 // ranks them with sqlite-vec.
@@ -108,7 +113,11 @@ func (s SQLite) searchVector(vector []float32, scope string, page int) ([]Result
 	if err != nil {
 		return nil, 0, err
 	}
-	dirs, total, err := s.scope(db, match)
+	dirs, err := s.dirs(db)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reading the dirs of %s: %w", dbPath, err)
+	}
+	ids, total, err := s.scope(db, match)
 	if err != nil {
 		return nil, 0, fmt.Errorf("counting %s: %w", dbPath, err)
 	}
@@ -128,15 +137,15 @@ func (s SQLite) searchVector(vector []float32, scope string, page int) ([]Result
 	var results []Result
 	switch {
 	case match == nil:
-		results, err = s.nearest(db, vectorText, nil, need)
-	case len(dirs) <= sqliteScopeDirs:
+		results, err = s.nearest(db, vectorText, dirs, nil, need)
+	case len(ids) <= sqliteScopeDirs:
 		// The scope is narrow enough to filter inside the KNN query, so
 		// its k nearest rows are the nearest rows in scope.
-		results, err = s.nearestDirs(db, vectorText, dirs, need)
+		results, err = s.nearestDirs(db, vectorText, dirs, ids, need)
 	default:
 		// The scope is too wide to filter inside the KNN query, so the
 		// nearest rows are taken first and narrowed afterwards.
-		results, err = s.nearestInScope(db, vectorText, match, need)
+		results, err = s.nearestInScope(db, vectorText, dirs, match, need)
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("searching %s: %w", dbPath, err)
@@ -152,49 +161,77 @@ func (s SQLite) searchVector(vector []float32, scope string, page int) ([]Result
 	return results, total, nil
 }
 
-// scope counts the images in scope and lists the dirs it matches. A scope
-// that matches no dir holds no images.
-func (s SQLite) scope(db *sql.DB, match func(string) bool) ([]string, int, error) {
+// dirs reads every dir's id and path, so that an image's dir_id can be
+// turned back into the path it shows.
+func (s SQLite) dirs(db *sql.DB) (map[int64]string, error) {
+	rows, err := db.Query(`select id, path from dirs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	dirs := map[int64]string{}
+	for rows.Next() {
+		var (
+			id   int64
+			path string
+		)
+		if err := rows.Scan(&id, &path); err != nil {
+			return nil, err
+		}
+		dirs[id] = path
+	}
+	return dirs, rows.Err()
+}
+
+// scope counts the images in scope and lists the ids of the dirs it
+// matches. A scope that matches no dir holds no images.
+func (s SQLite) scope(db *sql.DB, match func(string) bool) ([]int64, int, error) {
 	if match == nil {
 		var total int
 		err := db.QueryRow(`select count(*) from images`).Scan(&total)
 		return nil, total, err
 	}
-	rows, err := db.Query(`select dir, count(*) from images group by dir`)
+	rows, err := db.Query(`
+		select d.id, d.path, count(i.id)
+		from dirs d left join images i on i.dir_id = d.id
+		group by d.id`)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	var (
-		dirs  []string
+		ids   []int64
 		total int
 	)
 	for rows.Next() {
-		var dir string
-		var n int
-		if err := rows.Scan(&dir, &n); err != nil {
+		var (
+			id   int64
+			path string
+			n    int
+		)
+		if err := rows.Scan(&id, &path, &n); err != nil {
 			return nil, 0, err
 		}
-		if !match(dir) {
+		if !match(path) || n == 0 {
 			continue
 		}
-		dirs = append(dirs, dir)
+		ids = append(ids, id)
 		total += n
 	}
-	return dirs, total, rows.Err()
+	return ids, total, rows.Err()
 }
 
 // nearestInScope takes the nearest rows that the scope matches. Each pass
 // takes k rows of the whole table and the scope narrows them after, so k
 // doubles until the scope fills the pages before the wanted one or the table
 // runs out.
-func (s SQLite) nearestInScope(db *sql.DB, vectorText string, match func(string) bool, need int) ([]Result, error) {
+func (s SQLite) nearestInScope(db *sql.DB, vectorText string, dirs map[int64]string, match func(string) bool, need int) ([]Result, error) {
 	var rows int
 	if err := db.QueryRow(`select count(*) from images`).Scan(&rows); err != nil {
 		return nil, err
 	}
 	for k := min(need, rows); ; k = min(k*2, rows) {
-		results, err := s.nearest(db, vectorText, match, k)
+		results, err := s.nearest(db, vectorText, dirs, match, k)
 		if err != nil {
 			return nil, err
 		}
@@ -207,52 +244,61 @@ func (s SQLite) nearestInScope(db *sql.DB, vectorText string, match func(string)
 // nearest takes the k rows nearest vector from the images table, keeps those
 // whose dir match accepts and returns them with their score, nearest first.
 // A nil match keeps every row.
-func (s SQLite) nearest(db *sql.DB, vectorText string, match func(string) bool, k int) ([]Result, error) {
+func (s SQLite) nearest(db *sql.DB, vectorText string, dirs map[int64]string, match func(string) bool, k int) ([]Result, error) {
 	rows, err := db.Query(`
-		select dir, dir || '/' || name as path, distance as score
+		select dir_id, name, distance as score
 		from images
 		where vector match ? and k = ?
 		order by distance`, vectorText, k)
 	if err != nil {
 		return nil, err
 	}
-	return s.results(rows, k, match)
+	return s.results(rows, k, dirs, match)
 }
 
-// nearestDirs takes the k rows nearest vector among those in dirs. The dirs
+// nearestDirs takes the k rows nearest vector among those in ids. The dirs
 // are filtered by the vec0 scan itself, so k counts rows in scope.
-func (s SQLite) nearestDirs(db *sql.DB, vectorText string, dirs []string, k int) ([]Result, error) {
-	args := make([]any, 0, len(dirs)+2)
+func (s SQLite) nearestDirs(db *sql.DB, vectorText string, dirs map[int64]string, ids []int64, k int) ([]Result, error) {
+	args := make([]any, 0, len(ids)+2)
 	args = append(args, vectorText, k)
-	for _, dir := range dirs {
-		args = append(args, dir)
+	for _, id := range ids {
+		args = append(args, id)
 	}
 	rows, err := db.Query(`
-		select dir, dir || '/' || name as path, distance as score
+		select dir_id, name, distance as score
 		from images
-		where vector match ? and k = ? and dir in (`+
-		strings.TrimSuffix(strings.Repeat("?,", len(dirs)), ",")+`)
+		where vector match ? and k = ? and dir_id in (`+
+		strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")+`)
 		order by distance`, args...)
 	if err != nil {
 		return nil, err
 	}
-	return s.results(rows, k, nil)
+	return s.results(rows, k, dirs, nil)
 }
 
-// results reads a nearest-images query's dir, path and score columns, keeping
-// the rows whose dir match accepts. A nil match keeps every row.
-func (s SQLite) results(rows *sql.Rows, capacity int, match func(string) bool) ([]Result, error) {
+// results reads a nearest-images query's dir_id, name and score columns,
+// turns each dir_id into its path, and keeps the rows whose dir match
+// accepts. A nil match keeps every row.
+func (s SQLite) results(rows *sql.Rows, capacity int, dirs map[int64]string, match func(string) bool) ([]Result, error) {
 	defer rows.Close()
 	results := make([]Result, 0, capacity)
 	for rows.Next() {
-		var dir, path string
-		var score float64
-		if err := rows.Scan(&dir, &path, &score); err != nil {
+		var (
+			dirID int64
+			name  string
+			score float64
+		)
+		if err := rows.Scan(&dirID, &name, &score); err != nil {
 			return nil, err
+		}
+		dir, ok := dirs[dirID]
+		if !ok {
+			continue
 		}
 		if match != nil && !match(dir) {
 			continue
 		}
+		path := dir + "/" + name
 		result := Result{Path: path, Score: score}
 		if info, err := os.Stat(path); err == nil {
 			result.Size = info.Size()
@@ -262,8 +308,8 @@ func (s SQLite) results(rows *sql.Rows, capacity int, match func(string) bool) (
 	return results, rows.Err()
 }
 
-// EnsureDB creates the database's path and its images table when they do not
-// exist yet, and leaves an existing database as it is.
+// EnsureDB creates the database's path and its dirs and images tables when
+// they do not exist yet, and leaves an existing database as it is.
 func (s SQLite) EnsureDB() error {
 	path := s.Path
 	if _, err := os.Stat(path); err != nil {
@@ -289,8 +335,10 @@ func (s SQLite) EnsureDB() error {
 		return fmt.Errorf("opening %s: %w", path, err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(sqliteSchema); err != nil {
-		return fmt.Errorf("creating the images table in %s: %w", path, err)
+	for _, statement := range sqliteSchema {
+		if _, err := db.Exec(statement); err != nil {
+			return fmt.Errorf("creating the tables in %s: %w", path, err)
+		}
 	}
 	return nil
 }
@@ -315,11 +363,13 @@ func (s SQLite) vectorJSON(v []float32) string {
 // so how many images one insert carries.
 const sqliteIndexBatch = 8
 
-// sqliteIndexImage is an image being indexed, with the bytes its digest was
-// taken from and that an embedding needs.
+// sqliteIndexImage is an image being indexed, with the id of its dir, the
+// bytes its digest was taken from and that an embedding needs.
 type sqliteIndexImage struct {
-	path, name, dir, digest string
-	data                    []byte
+	path, name string
+	dirID      int64
+	digest     string
+	data       []byte
 }
 
 // sqliteIndexRecord is an image a batch inserts, with the place of its vector
@@ -372,8 +422,9 @@ func (s SQLite) Index(path string, recursive bool) (chan Progress, error) {
 }
 
 // Remove deletes path from the database: its image row, and, when path is a
-// folder, the rows of its images, those in the folders under it too. A path
-// that is not in the database is left alone.
+// folder, the rows of its images, those in the folders under it too, and the
+// dirs left without an image. A path that is not in the database is left
+// alone.
 func (s SQLite) Remove(path string) error {
 	if err := s.EnsureDB(); err != nil {
 		return err
@@ -383,14 +434,37 @@ func (s SQLite) Remove(path string) error {
 		return fmt.Errorf("opening %s: %w", s.Path, err)
 	}
 	defer db.Close()
+	// The image path names, then the images of the dir path names and
+	// those under it.
+	if _, err := db.Exec(`delete from images
+		where name = ? and dir_id = (select id from dirs where path = ?)`,
+		filepath.Base(path), filepath.Dir(path)); err != nil {
+		return fmt.Errorf("removing %s from %s: %w", path, s.Path, err)
+	}
 	prefix := strings.TrimSuffix(path, string(filepath.Separator)) + string(filepath.Separator)
-	_, err = db.Exec(`delete from images
-		where (dir = ? and name = ?) or dir = ? or instr(dir, ?) = 1`,
-		filepath.Dir(path), filepath.Base(path), path, prefix)
-	if err != nil {
+	if _, err := db.Exec(`delete from images
+		where dir_id in (select id from dirs where path = ? or instr(path, ?) = 1)`,
+		path, prefix); err != nil {
+		return fmt.Errorf("removing %s from %s: %w", path, s.Path, err)
+	}
+	if _, err := db.Exec(`delete from dirs where id not in (select dir_id from images)`); err != nil {
 		return fmt.Errorf("removing %s from %s: %w", path, s.Path, err)
 	}
 	return nil
+}
+
+// ensureDir returns the id of the dir at path, adding it when the database
+// has not seen it before. The upsert's update lets RETURNING give back the
+// row's id whether the insert added it or the conflict found it.
+func (s SQLite) ensureDir(db *sql.DB, path string) (int64, error) {
+	var id int64
+	if err := db.QueryRow(`
+		insert into dirs(path) values (?)
+		on conflict(path) do update set id = id
+		returning id`, path).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // indexFiles adds paths to the database, embedding the images the database
@@ -423,6 +497,20 @@ func (s SQLite) indexFiles(db *sql.DB, paths []string, progress chan<- Progress)
 		unique = unique[:0]
 		records = records[:0]
 		vectors = nil
+	}
+	// dirIDs remembers the id of each dir already looked up, so a run of
+	// images in one dir asks the database once.
+	dirIDs := map[string]int64{}
+	dirIDOf := func(path string) (int64, error) {
+		if id, ok := dirIDs[path]; ok {
+			return id, nil
+		}
+		id, err := s.ensureDir(db, path)
+		if err != nil {
+			return 0, err
+		}
+		dirIDs[path] = id
+		return id, nil
 	}
 	// embedAndInsert embeds the images and inserts them with their vectors.
 	// A batch the embedding service rejects is halved and tried again, so
@@ -461,11 +549,11 @@ func (s SQLite) indexFiles(db *sql.DB, paths []string, progress chan<- Progress)
 			for _, record := range records[i] {
 				image := record.image
 				values = append(values, "(?, ?, ?, ?)")
-				args = append(args, image.name, image.dir, image.digest, vector)
+				args = append(args, image.name, image.dirID, image.digest, vector)
 				rows++
 			}
 		}
-		if _, err := db.Exec(`insert into images(name, dir, digest, vector) values `+
+		if _, err := db.Exec(`insert into images(name, dir_id, digest, vector) values `+
 			strings.Join(values, ", "), args...); err != nil {
 			return fmt.Errorf("adding the images: %w", err)
 		}
@@ -494,13 +582,17 @@ func (s SQLite) indexFiles(db *sql.DB, paths []string, progress chan<- Progress)
 			continue
 		}
 		name, dir := filepath.Base(path), filepath.Dir(path)
+		dirID, err := dirIDOf(dir)
+		if err != nil {
+			return fmt.Errorf("looking up the dir of %s: %w", path, err)
+		}
 		digest := fmt.Sprintf("%x", md5.Sum(data))
 
 		// A row with the image's digest and its dir and name is this
 		// image already indexed.
 		var known bool
-		if err := db.QueryRow(`select exists(select 1 from images where digest = ? and dir = ? and name = ?)`,
-			digest, dir, name).Scan(&known); err != nil {
+		if err := db.QueryRow(`select exists(select 1 from images where digest = ? and dir_id = ? and name = ?)`,
+			digest, dirID, name).Scan(&known); err != nil {
 			return fmt.Errorf("looking up %s: %w", path, err)
 		}
 		if known {
@@ -508,13 +600,13 @@ func (s SQLite) indexFiles(db *sql.DB, paths []string, progress chan<- Progress)
 			continue
 		}
 
-		image := sqliteIndexImage{path: path, name: name, dir: dir, digest: digest, data: data}
+		image := sqliteIndexImage{path: path, name: name, dirID: dirID, digest: digest, data: data}
 		// A row with the digest alone is another copy of the image: insert
 		// this path with that row's vector rather than embedding the same
 		// picture again.
-		copied, err := db.Exec(`insert into images(name, dir, digest, vector)
+		copied, err := db.Exec(`insert into images(name, dir_id, digest, vector)
 			select ?, ?, ?, vector from images where digest = ? limit 1`,
-			name, dir, digest, digest)
+			name, dirID, digest, digest)
 		if err != nil {
 			return fmt.Errorf("copying %s: %w", path, err)
 		}
