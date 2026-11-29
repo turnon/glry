@@ -19,19 +19,24 @@ import (
 // with the pgvector extension, and ranks them by the inner product of their
 // vectors and the query's, which pgvector's <#> operator orders.
 //
-// The table mirrors the sqlite way's images table: a name, a dir and a
-// digest identify a file, and the vector is what a search ranks it by.
+// The tables mirror the sqlite way's: dirs holds each dir's path, and
+// images holds a name, a dir and a digest that identify a file, with the
+// vector a search ranks it by.
 var pgSchema = []string{
 	`create extension if not exists vector`,
-	fmt.Sprintf(`create table if not exists images (
+	`create table if not exists glry_dirs (
+		id bigserial primary key,
+		path text not null unique
+	)`,
+	fmt.Sprintf(`create table if not exists glry_images (
 		id bigserial primary key,
 		name text not null,
-		dir text not null,
+		dir_id bigint not null references glry_dirs (id),
 		digest text not null,
 		vector vector(%d) not null
 	)`, VectorDims),
-	`create index if not exists images_digest_idx on images (digest)`,
-	`create index if not exists images_dir_idx on images (dir)`,
+	`create index if not exists glry_images_digest_idx on glry_images (digest)`,
+	`create index if not exists glry_images_dir_idx on glry_images (dir_id)`,
 }
 
 // Postgres is the postgresql search way: it keeps image embeddings in the
@@ -63,8 +68,8 @@ func (p Postgres) connect(ctx context.Context) (*pgx.Conn, error) {
 	return conn, nil
 }
 
-// EnsureDB creates the vector extension and the images table when they do
-// not exist yet, and leaves an existing database as it is.
+// EnsureDB creates the vector extension and the dirs and images tables when
+// they do not exist yet, and leaves an existing database as it is.
 func (p Postgres) EnsureDB(ctx context.Context) error {
 	if strings.TrimSpace(p.DSN) == "" {
 		return fmt.Errorf(`the postgresql search way needs a "dsn" in search.backends`)
@@ -76,7 +81,7 @@ func (p Postgres) EnsureDB(ctx context.Context) error {
 	defer conn.Close(ctx)
 	for _, statement := range pgSchema {
 		if _, err := conn.Exec(ctx, statement); err != nil {
-			return fmt.Errorf("preparing the images table: %w", err)
+			return fmt.Errorf("preparing the tables: %w", err)
 		}
 	}
 	return nil
@@ -112,7 +117,11 @@ func (p Postgres) searchVector(ctx context.Context, conn *pgx.Conn, vector []flo
 	// total is how many images the scope holds, which the view's count
 	// shows. The scope matches dirs, so it is applied to their groups in
 	// the same pass that counts their images.
-	dirs, total, err := p.scope(ctx, conn, match)
+	dirs, err := p.dirs(ctx, conn)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reading the dirs: %w", err)
+	}
+	ids, total, err := p.scope(ctx, conn, match)
 	if err != nil {
 		return nil, 0, fmt.Errorf("counting the images: %w", err)
 	}
@@ -128,70 +137,107 @@ func (p Postgres) searchVector(ctx context.Context, conn *pgx.Conn, vector []flo
 	vec := pgvector.NewVector(vector)
 	if match == nil {
 		rows, err = conn.Query(ctx, `
-			select dir, dir || '/' || name as path, vector <#> $1 as score
-			from images
+			select dir_id, name, vector <#> $1 as score
+			from glry_images
 			order by vector <#> $1
 			limit $2 offset $3`, vec, PageSize, offset)
 	} else {
 		rows, err = conn.Query(ctx, `
-			select dir, dir || '/' || name as path, vector <#> $1 as score
-			from images
-			where dir = any($2)
+			select dir_id, name, vector <#> $1 as score
+			from glry_images
+			where dir_id = any($2)
 			order by vector <#> $1
-			limit $3 offset $4`, vec, dirs, PageSize, offset)
+			limit $3 offset $4`, vec, ids, PageSize, offset)
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("searching the images: %w", err)
 	}
-	results, err := p.results(rows, PageSize)
+	results, err := p.results(rows, PageSize, dirs)
 	if err != nil {
 		return nil, 0, fmt.Errorf("searching the images: %w", err)
 	}
 	return results, total, nil
 }
 
-// scope counts the images in scope and lists the dirs it matches. A scope
-// that matches no dir holds no images.
-func (p Postgres) scope(ctx context.Context, conn *pgx.Conn, match func(string) bool) ([]string, int, error) {
+// dirs reads every dir's id and path, so that an image's dir_id can be
+// turned back into the path it shows.
+func (p Postgres) dirs(ctx context.Context, conn *pgx.Conn) (map[int64]string, error) {
+	rows, err := conn.Query(ctx, `select id, path from glry_dirs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	dirs := map[int64]string{}
+	for rows.Next() {
+		var (
+			id   int64
+			path string
+		)
+		if err := rows.Scan(&id, &path); err != nil {
+			return nil, err
+		}
+		dirs[id] = path
+	}
+	return dirs, rows.Err()
+}
+
+// scope counts the images in scope and lists the ids of the dirs it
+// matches. A scope that matches no dir holds no images.
+func (p Postgres) scope(ctx context.Context, conn *pgx.Conn, match func(string) bool) ([]int64, int, error) {
 	if match == nil {
 		var total int
-		err := conn.QueryRow(ctx, `select count(*) from images`).Scan(&total)
+		err := conn.QueryRow(ctx, `select count(*) from glry_images`).Scan(&total)
 		return nil, total, err
 	}
-	rows, err := conn.Query(ctx, `select dir, count(*) from images group by dir`)
+	rows, err := conn.Query(ctx, `
+		select d.id, d.path, count(i.id)
+		from glry_dirs d left join glry_images i on i.dir_id = d.id
+		group by d.id, d.path`)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	var (
-		dirs  []string
+		ids   []int64
 		total int
 	)
 	for rows.Next() {
-		var dir string
-		var n int
-		if err := rows.Scan(&dir, &n); err != nil {
+		var (
+			id   int64
+			path string
+			n    int
+		)
+		if err := rows.Scan(&id, &path, &n); err != nil {
 			return nil, 0, err
 		}
-		if !match(dir) {
+		if !match(path) || n == 0 {
 			continue
 		}
-		dirs = append(dirs, dir)
+		ids = append(ids, id)
 		total += n
 	}
-	return dirs, total, rows.Err()
+	return ids, total, rows.Err()
 }
 
-// results reads a nearest-images query's dir, path and score columns.
-func (p Postgres) results(rows pgx.Rows, capacity int) ([]Result, error) {
+// results reads a nearest-images query's dir_id, name and score columns,
+// turns each dir_id into its dir and the path it shows.
+func (p Postgres) results(rows pgx.Rows, capacity int, dirs map[int64]string) ([]Result, error) {
 	defer rows.Close()
 	results := make([]Result, 0, capacity)
 	for rows.Next() {
-		var dir, path string
-		var score float64
-		if err := rows.Scan(&dir, &path, &score); err != nil {
+		var (
+			dirID int64
+			name  string
+			score float64
+		)
+		if err := rows.Scan(&dirID, &name, &score); err != nil {
 			return nil, err
 		}
+		dir, ok := dirs[dirID]
+		if !ok {
+			continue
+		}
+		path := dir + "/" + name
 		result := Result{Path: path, Score: score}
 		if info, err := os.Stat(path); err == nil {
 			result.Size = info.Size()
@@ -205,11 +251,13 @@ func (p Postgres) results(rows pgx.Rows, capacity int) ([]Result, error) {
 // how many images one insert carries.
 const pgIndexBatch = 8
 
-// pgIndexImage is an image being indexed, with the bytes its digest was
-// taken from and that an embedding needs.
+// pgIndexImage is an image being indexed, with the id of its dir, the bytes
+// its digest was taken from and that an embedding needs.
 type pgIndexImage struct {
-	path, name, dir, digest string
-	data                    []byte
+	path, name string
+	dirID      int64
+	digest     string
+	data       []byte
 }
 
 // pgIndexRecord is an image a batch inserts, with the place of its vector
@@ -263,8 +311,9 @@ func (p Postgres) Index(path string, recursive bool) (chan Progress, error) {
 }
 
 // Remove deletes path from the database: its image row, and, when path is a
-// folder, the rows of its images, those in the folders under it too. A path
-// that is not in the database is left alone.
+// folder, the rows of its images, those in the folders under it too, and the
+// dirs left without an image. A path that is not in the database is left
+// alone.
 func (p Postgres) Remove(path string) error {
 	ctx := context.Background()
 	if err := p.EnsureDB(ctx); err != nil {
@@ -275,14 +324,37 @@ func (p Postgres) Remove(path string) error {
 		return err
 	}
 	defer conn.Close(ctx)
+	// The image path names, then the images of the dir path names and
+	// those under it.
+	if _, err := conn.Exec(ctx, `delete from glry_images
+		where name = $1 and dir_id = (select id from glry_dirs where path = $2)`,
+		filepath.Base(path), filepath.Dir(path)); err != nil {
+		return fmt.Errorf("removing %s from the postgresql database: %w", path, err)
+	}
 	prefix := strings.TrimSuffix(path, string(filepath.Separator)) + string(filepath.Separator)
-	_, err = conn.Exec(ctx, `delete from images
-		where (dir = $1 and name = $2) or dir = $3 or left(dir, length($4)) = $4`,
-		filepath.Dir(path), filepath.Base(path), path, prefix)
-	if err != nil {
+	if _, err := conn.Exec(ctx, `delete from glry_images
+		where dir_id in (select id from glry_dirs where path = $1 or left(path, length($2)) = $2)`,
+		path, prefix); err != nil {
+		return fmt.Errorf("removing %s from the postgresql database: %w", path, err)
+	}
+	if _, err := conn.Exec(ctx, `delete from glry_dirs where id not in (select dir_id from glry_images)`); err != nil {
 		return fmt.Errorf("removing %s from the postgresql database: %w", path, err)
 	}
 	return nil
+}
+
+// ensureDir returns the id of the dir at path, adding it when the database
+// has not seen it before. The upsert's update lets RETURNING give back the
+// row's id whether the insert added it or the conflict found it.
+func (p Postgres) ensureDir(ctx context.Context, conn *pgx.Conn, path string) (int64, error) {
+	var id int64
+	if err := conn.QueryRow(ctx, `
+		insert into glry_dirs(path) values ($1)
+		on conflict(path) do update set path = excluded.path
+		returning id`, path).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // indexFiles adds paths to the database, embedding the images the database
@@ -315,6 +387,20 @@ func (p Postgres) indexFiles(ctx context.Context, conn *pgx.Conn, paths []string
 		unique = unique[:0]
 		records = records[:0]
 		vectors = nil
+	}
+	// dirIDs remembers the id of each dir already looked up, so a run of
+	// images in one dir asks the database once.
+	dirIDs := map[string]int64{}
+	dirIDOf := func(path string) (int64, error) {
+		if id, ok := dirIDs[path]; ok {
+			return id, nil
+		}
+		id, err := p.ensureDir(ctx, conn, path)
+		if err != nil {
+			return 0, err
+		}
+		dirIDs[path] = id
+		return id, nil
 	}
 	// embedAndInsert embeds the images and inserts them with their vectors.
 	// A batch the embedding service rejects is halved and tried again, so
@@ -354,11 +440,11 @@ func (p Postgres) indexFiles(ctx context.Context, conn *pgx.Conn, paths []string
 				image := record.image
 				values = append(values, fmt.Sprintf("($%d, $%d, $%d, $%d)",
 					rows*4+1, rows*4+2, rows*4+3, rows*4+4))
-				args = append(args, image.name, image.dir, image.digest, vector)
+				args = append(args, image.name, image.dirID, image.digest, vector)
 				rows++
 			}
 		}
-		if _, err := conn.Exec(ctx, `insert into images(name, dir, digest, vector) values `+
+		if _, err := conn.Exec(ctx, `insert into glry_images(name, dir_id, digest, vector) values `+
 			strings.Join(values, ", "), args...); err != nil {
 			return fmt.Errorf("adding the images: %w", err)
 		}
@@ -387,13 +473,17 @@ func (p Postgres) indexFiles(ctx context.Context, conn *pgx.Conn, paths []string
 			continue
 		}
 		name, dir := filepath.Base(path), filepath.Dir(path)
+		dirID, err := dirIDOf(dir)
+		if err != nil {
+			return fmt.Errorf("looking up the dir of %s: %w", path, err)
+		}
 		digest := fmt.Sprintf("%x", md5.Sum(data))
 
 		// A row with the image's digest and its dir and name is this
 		// image already indexed.
 		var known bool
-		if err := conn.QueryRow(ctx, `select exists(select 1 from images where digest = $1 and dir = $2 and name = $3)`,
-			digest, dir, name).Scan(&known); err != nil {
+		if err := conn.QueryRow(ctx, `select exists(select 1 from glry_images where digest = $1 and dir_id = $2 and name = $3)`,
+			digest, dirID, name).Scan(&known); err != nil {
 			return fmt.Errorf("looking up %s: %w", path, err)
 		}
 		if known {
@@ -401,13 +491,13 @@ func (p Postgres) indexFiles(ctx context.Context, conn *pgx.Conn, paths []string
 			continue
 		}
 
-		image := pgIndexImage{path: path, name: name, dir: dir, digest: digest, data: data}
+		image := pgIndexImage{path: path, name: name, dirID: dirID, digest: digest, data: data}
 		// A row with the digest alone is another copy of the image: insert
 		// this path with that row's vector rather than embedding the same
 		// picture again.
-		copied, err := conn.Exec(ctx, `insert into images(name, dir, digest, vector)
-			select $1, $2, $3, vector from images where digest = $4 limit 1`,
-			name, dir, digest, digest)
+		copied, err := conn.Exec(ctx, `insert into glry_images(name, dir_id, digest, vector)
+			select $1, $2, $3, vector from glry_images where digest = $4 limit 1`,
+			name, dirID, digest, digest)
 		if err != nil {
 			return fmt.Errorf("copying %s: %w", path, err)
 		}

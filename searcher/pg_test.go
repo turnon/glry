@@ -76,11 +76,19 @@ func pgTestSearcher(t *testing.T) (Postgres, *pgx.Conn) {
 // tests can tell how near the images rank.
 func pgInsert(t *testing.T, conn *pgx.Conn, dir, name string, x float32) {
 	t.Helper()
+	ctx := context.Background()
+	var dirID int64
+	if err := conn.QueryRow(ctx, `
+		insert into glry_dirs(path) values ($1)
+		on conflict(path) do update set path = excluded.path
+		returning id`, dir).Scan(&dirID); err != nil {
+		t.Fatal(err)
+	}
 	vector := make([]float32, VectorDims)
 	vector[0] = x
-	if _, err := conn.Exec(context.Background(),
-		`insert into images(name, dir, digest, vector) values ($1, $2, $3, $4)`,
-		name, dir, "digest", pgvector.NewVector(vector)); err != nil {
+	if _, err := conn.Exec(ctx,
+		`insert into glry_images(name, dir_id, digest, vector) values ($1, $2, $3, $4)`,
+		name, dirID, "digest", pgvector.NewVector(vector)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -259,7 +267,7 @@ func TestPostgresIndexAddsImagesAndSkipsFailures(t *testing.T) {
 	}
 	defer conn.Close(context.Background())
 	var count int
-	if err := conn.QueryRow(context.Background(), `select count(*) from images`).Scan(&count); err != nil {
+	if err := conn.QueryRow(context.Background(), `select count(*) from glry_images`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 {
@@ -317,14 +325,14 @@ func TestPostgresIndexCopiesAndSkipsKnownImages(t *testing.T) {
 	}
 	defer conn.Close(ctx)
 	var count int
-	if err := conn.QueryRow(ctx, `select count(*) from images`).Scan(&count); err != nil {
+	if err := conn.QueryRow(ctx, `select count(*) from glry_images`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 2 {
 		t.Errorf("the database holds %d images, want 2", count)
 	}
 	var same bool
-	if err := conn.QueryRow(ctx, `select (select count(distinct vector) from images) = 1`).Scan(&same); err != nil {
+	if err := conn.QueryRow(ctx, `select (select count(distinct vector) from glry_images) = 1`).Scan(&same); err != nil {
 		t.Fatal(err)
 	}
 	if !same {
@@ -346,7 +354,7 @@ func TestPostgresRemoveFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	var paths []string
-	rows, err := conn.Query(context.Background(), `select dir || '/' || name from images order by name`)
+	rows, err := conn.Query(context.Background(), `select d.path || '/' || i.name from glry_images i join glry_dirs d on d.id = i.dir_id order by i.name`)
 	if err != nil {
 		t.Fatal(err)
 	}
