@@ -31,6 +31,10 @@ const (
 	searchWayPostgresql searchWay = "postgresql"
 )
 
+// searchWayNames is the ways a backend can serve, in the order the config
+// file and the config form list them.
+var searchWayNames = []searchWay{searchWayGmbd, searchWaySQLite, searchWayPostgresql}
+
 // parseSearchWay reads a search.way value. An empty value is gmbd, so a
 // config written before the search settings existed keeps working.
 func parseSearchWay(s string) (searchWay, error) {
@@ -42,16 +46,18 @@ func parseSearchWay(s string) (searchWay, error) {
 	case searchWayPostgresql:
 		return searchWayPostgresql, nil
 	}
-	return "", fmt.Errorf(`search.way must be "gmbd", "sqlite" or "postgresql"`)
+	return "", fmt.Errorf(`search must be "gmbd", "sqlite" or "postgresql"`)
 }
 
 // settings is what the config file holds, once read: the size of a grid
 // cell, how the search view finds images, the backends it can choose from,
-// and the embedding service.
+// and the embedding service. backend is the index of the chosen one in
+// backends.
 type settings struct {
 	cell      cellSize
 	searchWay searchWay
 	backends  []searchBackend
+	backend   wayIndex
 	embed     embedding.EmbedConfig
 }
 
@@ -59,8 +65,28 @@ func defaultSettings() settings {
 	return settings{
 		cell:      defaultCellSize(),
 		searchWay: searchWayGmbd,
+		backends:  defaultBackends(),
 		embed:     embedding.DefaultEmbedConfig(),
 	}
+}
+
+// defaultBackends is the list a config without any backends uses: one
+// backend per way.
+func defaultBackends() []searchBackend {
+	backends := make([]searchBackend, 0, len(searchWayNames))
+	for _, way := range searchWayNames {
+		backends = append(backends, searchBackend{Way: string(way)})
+	}
+	return backends
+}
+
+// searchWayOptions returns the ways the form offers for a new backend.
+func searchWayOptions() []string {
+	options := make([]string, len(searchWayNames))
+	for i, way := range searchWayNames {
+		options[i] = string(way)
+	}
+	return options
 }
 
 // cellSize is the size of a grid cell, in DIPs.
@@ -86,73 +112,147 @@ type cellConfig struct {
 	Width  string `json:"width"`
 }
 
-// searchConfig chooses how the search view finds images. The embed config
-// beside it names the service that turns a query into the vector the sqlite
-// and postgresql ways match. backends names what each way needs: the
-// postgresql way's entry holds its DSN.
+// searchConfig chooses how the search view finds images: backends lists
+// them in the order the form shows them, and Way is the index of the chosen
+// one in backends. The embed config beside it names the service that turns
+// a query into the vector the sqlite and postgresql ways match.
 type searchConfig struct {
-	Way      string          `json:"way"`
+	Way      wayIndex        `json:"way"`
 	Backends []searchBackend `json:"backends,omitempty"`
 }
 
-// searchBackend is one entry of search.backends: the way it serves, and the
-// DSN the postgresql way connects with.
+// wayIndex is search.way: the index of the chosen backend in
+// search.backends. An older config named the way instead, as "sqlite", so
+// reading one turns that name into the index of the way's backend; writing
+// always stores the index.
+type wayIndex int
+
+// UnmarshalJSON reads search's object, since resolving a way named by an
+// older config needs the backends beside it.
+func (s *searchConfig) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Way      json.RawMessage `json:"way"`
+		Backends []searchBackend `json:"backends"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	s.Backends = raw.Backends
+	s.Way = 0
+	if len(raw.Way) == 0 {
+		return nil
+	}
+	var index int
+	if err := json.Unmarshal(raw.Way, &index); err == nil {
+		s.Way = wayIndex(index)
+		return nil
+	}
+	var name string
+	if err := json.Unmarshal(raw.Way, &name); err != nil {
+		return fmt.Errorf("search.way must be the index of a backend")
+	}
+	way, err := parseSearchWay(name)
+	if err != nil {
+		return err
+	}
+	if len(s.Backends) > 0 {
+		s.Way = backendIndex(s.Backends, way)
+		return nil
+	}
+	// Without backends, the load fills in defaultBackends, whose order is
+	// searchWayNames'.
+	for i, known := range searchWayNames {
+		if known == way {
+			s.Way = wayIndex(i)
+			break
+		}
+	}
+	return nil
+}
+
+// searchBackend is one entry of search.backends: the way it serves, the
+// DSN the postgresql way connects with, the database file the sqlite way
+// owns, and whether the form added it and has yet to save it, which leaves
+// its way open to change.
 type searchBackend struct {
-	Way string `json:"way"`
-	DSN string `json:"dsn,omitempty"`
+	Way  string `json:"way"`
+	DSN  string `json:"dsn,omitempty"`
+	Path string `json:"path,omitempty"`
+
+	draft bool
 }
 
-// postgresDSN returns the DSN of the postgresql backend in backends, which
-// the postgresql search way needs.
-func postgresDSN(backends []searchBackend) (string, error) {
-	for _, backend := range backends {
-		if !strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWayPostgresql)) {
-			continue
-		}
-		dsn := strings.TrimSpace(backend.DSN)
-		if dsn == "" {
-			return "", fmt.Errorf(`the postgresql backend in search.backends needs a "dsn"`)
-		}
-		return dsn, nil
-	}
-	return "", fmt.Errorf(`search.way is "postgresql", so search.backends must hold {"way": "postgresql", "dsn": "..."}`)
-}
-
-// postgresBackend returns the postgresql entry of backends, adding one the
-// form can fill when it is missing.
-func postgresBackend(backends *[]searchBackend) *searchBackend {
-	for i := range *backends {
-		if strings.EqualFold(strings.TrimSpace((*backends)[i].Way), string(searchWayPostgresql)) {
-			(*backends)[i].Way = string(searchWayPostgresql)
-			return &(*backends)[i]
+// backendIndex returns the index of way's backend in backends, or 0 when
+// none serves it.
+func backendIndex(backends []searchBackend, way searchWay) wayIndex {
+	for i, backend := range backends {
+		if strings.EqualFold(strings.TrimSpace(backend.Way), string(way)) {
+			return wayIndex(i)
 		}
 	}
-	*backends = append(*backends, searchBackend{Way: string(searchWayPostgresql)})
-	return &(*backends)[len(*backends)-1]
+	return 0
 }
 
-// savedBackends returns the backends to write: a postgresql entry without a
-// DSN is left out unless the postgresql way needs it, which the save has
-// already refused.
-func savedBackends(way searchWay, backends []searchBackend) []searchBackend {
+// validBackends drops the backends whose way the app does not know, logging
+// each, and trims what they hold.
+func validBackends(path string, backends []searchBackend) []searchBackend {
 	kept := make([]searchBackend, 0, len(backends))
 	for _, backend := range backends {
-		postgres := strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWayPostgresql))
-		if postgres && strings.TrimSpace(backend.DSN) == "" && way != searchWayPostgresql {
+		way, err := parseSearchWay(backend.Way)
+		if err != nil {
+			log.Printf("%s: search.backends: %v", path, err)
 			continue
 		}
-		kept = append(kept, searchBackend{Way: backend.Way, DSN: strings.TrimSpace(backend.DSN)})
+		kept = append(kept, searchBackend{
+			Way:  string(way),
+			DSN:  strings.TrimSpace(backend.DSN),
+			Path: strings.TrimSpace(backend.Path),
+		})
 	}
 	return kept
 }
 
+// usableBackend returns the index of the first backend that can search: one
+// whose way is not postgresql, or whose DSN is filled.
+func usableBackend(backends []searchBackend) (wayIndex, bool) {
+	for i, backend := range backends {
+		way, err := parseSearchWay(backend.Way)
+		if err != nil {
+			continue
+		}
+		if way != searchWayPostgresql || strings.TrimSpace(backend.DSN) != "" {
+			return wayIndex(i), true
+		}
+	}
+	return 0, false
+}
+
+// postgresDSN returns backend's DSN, which the postgresql way needs.
+func postgresDSN(backend searchBackend) (string, error) {
+	dsn := strings.TrimSpace(backend.DSN)
+	if dsn == "" {
+		return "", fmt.Errorf(`the postgresql backend in search.backends needs a "dsn"`)
+	}
+	return dsn, nil
+}
+
+// sqlitePath returns backend's database file, or the one the app keeps
+// when it names none.
+func sqlitePath(backend searchBackend) string {
+	if path := strings.TrimSpace(backend.Path); path != "" {
+		return path
+	}
+	return defaultSQLitePath()
+}
+
 func defaultConfigFile() configFile {
+	backends := defaultBackends()
 	return configFile{
 		Cell: cellConfig{
 			Height: fmt.Sprintf("%dpx", defaultCellHeight),
 			Width:  fmt.Sprintf("%dpx", defaultCellWidth),
 		},
-		Search: searchConfig{Way: string(searchWayGmbd)},
+		Search: searchConfig{Way: backendIndex(backends, searchWayGmbd), Backends: backends},
 		Embed:  embedding.DefaultEmbedConfig(),
 	}
 }
@@ -211,22 +311,38 @@ func loadConfig(path string) settings {
 			log.Printf("%s: cell height: %v", path, err)
 		}
 	}
-	if cfg.Search.Way != "" {
-		if way, err := parseSearchWay(cfg.Search.Way); err == nil {
-			if way != searchWayPostgresql {
-				s.searchWay = way
-			} else if _, err := postgresDSN(cfg.Search.Backends); err != nil {
-				log.Printf("%s: %v", path, err)
+	backends := cfg.Search.Backends
+	if len(backends) == 0 {
+		backends = defaultBackends()
+	}
+	backends = validBackends(path, backends)
+	if len(backends) == 0 {
+		backends = defaultBackends()
+	}
+	index := cfg.Search.Way
+	if index < 0 || int(index) >= len(backends) {
+		log.Printf("%s: search.way: %d is not a backend index", path, int(index))
+		index = 0
+	}
+	way, err := parseSearchWay(backends[index].Way)
+	if err != nil {
+		log.Printf("%s: search.backends[%d]: %v", path, int(index), err)
+		index, way = 0, searchWayGmbd
+	}
+	if way == searchWayPostgresql {
+		if _, err := postgresDSN(backends[index]); err != nil {
+			log.Printf("%s: search.backends[%d]: %v", path, int(index), err)
+			if fallback, ok := usableBackend(backends); ok {
+				index = fallback
+				way, _ = parseSearchWay(backends[index].Way)
 			} else {
-				s.searchWay = way
+				way = searchWayGmbd
 			}
-		} else {
-			log.Printf("%s: %v", path, err)
 		}
 	}
-	if len(cfg.Search.Backends) > 0 {
-		s.backends = cfg.Search.Backends
-	}
+	s.searchWay = way
+	s.backends = backends
+	s.backend = index
 	if cfg.Embed.URL != "" {
 		s.embed.URL = strings.TrimSpace(cfg.Embed.URL)
 	}
@@ -284,7 +400,11 @@ func (a *app) loadSettings(path string) {
 	a.setCellSize(s.cell)
 	a.pgDSN = ""
 	if s.searchWay == searchWayPostgresql {
-		a.pgDSN, _ = postgresDSN(s.backends)
+		a.pgDSN, _ = postgresDSN(s.backends[s.backend])
+	}
+	a.sqlitePath = defaultSQLitePath()
+	if s.searchWay == searchWaySQLite {
+		a.sqlitePath = sqlitePath(s.backends[s.backend])
 	}
 	a.setSearcher(s.searchWay)
 	a.embed.SetConfig(s.embed)
@@ -293,7 +413,7 @@ func (a *app) loadSettings(path string) {
 			Width:  formatPixels(s.cell.width),
 			Height: formatPixels(s.cell.height),
 		},
-		Search: searchConfig{Way: string(s.searchWay), Backends: s.backends},
+		Search: searchConfig{Way: s.backend, Backends: s.backends},
 		Embed:  a.embed.Config(),
 	}
 	a.configErr = ""
@@ -324,7 +444,9 @@ func configSection(c *ui.Context, title string, fn func()) {
 }
 
 // configView edits the config file as a form: a section for each part of
-// config.json's cell, search and embed objects.
+// config.json's cell, embed and search objects, in that order. The search
+// section lists every backend after a radio button, whose index the form
+// stores as search.way, and adds a backend below them.
 func (a *app) configView(c *ui.Context) {
 	t := c.Theme()
 	embedDefaults := embedding.DefaultEmbedConfig()
@@ -344,19 +466,6 @@ func (a *app) configView(c *ui.Context) {
 						ui.TextInput(c, &a.config.Cell.Height).Placeholder(formatPixels(defaultCellHeight)).FillWidth().MaxWidth(100).OnChange(edited)
 					})
 				})
-				configSection(c, "Search", func() {
-					ui.Field(c, "Way", func() {
-						ui.Select(c, &a.config.Search.Way, []string{string(searchWayGmbd), string(searchWaySQLite), string(searchWayPostgresql)}).FillWidth().MaxWidth(150).OnChange(edited)
-					})
-					// Only the postgresql way connects with a DSN, so the
-					// field shows for it alone.
-					if way, err := parseSearchWay(a.config.Search.Way); err == nil && way == searchWayPostgresql {
-						pg := postgresBackend(&a.config.Search.Backends)
-						ui.Field(c, "DSN", func() {
-							ui.TextInput(c, &pg.DSN).Placeholder("postgres://user:password@host:5432/dbname").FillWidth().OnChange(edited)
-						})
-					}
-				})
 				configSection(c, "Embedding", func() {
 					ui.Field(c, "URL", func() {
 						ui.TextInput(c, &a.config.Embed.URL).Placeholder(embedDefaults.URL).FillWidth().MaxWidth(300).OnChange(edited)
@@ -364,6 +473,16 @@ func (a *app) configView(c *ui.Context) {
 					ui.Field(c, "Model", func() {
 						ui.TextInput(c, &a.config.Embed.Model).Placeholder(embedDefaults.Model).FillWidth().MaxWidth(400).OnChange(edited)
 					})
+				})
+				configSection(c, "Search", func() {
+					// A radio per backend chooses search.way, the index of
+					// the chosen backend in search.backends.
+					ui.RadioGroup(c, func() {
+						for i := range a.config.Search.Backends {
+							a.searchBackendField(c, i, edited)
+						}
+					}).Label("Backends")
+					ui.Button(c, "Add backend").AlignSelf(ui.Start).MarginStart(32).OnClick(a.addSearchBackend)
 				})
 			}).FillWidth()
 		})
@@ -386,10 +505,107 @@ func (a *app) configView(c *ui.Context) {
 	})
 }
 
+// searchBackendField shows backend i of the form: the radio that chooses
+// it, its way, the cross that removes it, and, for the postgresql way, the
+// DSN it connects with. A backend the form added shows a select for its way
+// until a save fixes it.
+func (a *app) searchBackendField(c *ui.Context, i int, edited func()) {
+	t := c.Theme()
+	backend := &a.config.Search.Backends[i]
+	name := strings.TrimSpace(backend.Way)
+	if name == "" {
+		name = "new backend"
+	}
+	label := fmt.Sprintf("backend %d (%s)", i+1, name)
+	block := ui.Column(c).Gap(6).Shrink(0).FillWidth().Padding(6, 8).Radius(t.Radius)
+	if block.Hovered() {
+		block.Background(t.SurfacePressed)
+	}
+	block.Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Radio(c, &a.config.Search.Way, wayIndex(i), "").Label("Use " + label).OnChange(edited)
+			ui.Text(c, "Way:").FontSize(12).TextColor(t.TextMuted)
+			if backend.draft {
+				ui.Select(c, &backend.Way, searchWayOptions()).Width(140).Label("Way of " + label).OnChange(edited)
+			} else {
+				ui.Text(c, name)
+			}
+			ui.Spacer(c)
+			// The bin shows while the backend is under the pointer, so
+			// that the list stays quiet until a backend can be removed.
+			// It keeps its room while hidden, so that the backend does
+			// not change height as the pointer enters it.
+			remove := ui.ButtonBase(c).Label("Remove "+label).Shrink(0).
+				Padding(5, 6).Radius(t.Radius).TextColor(t.TextMuted).
+				OnClick(func() { a.removeSearchBackend(i) })
+			if !block.Hovered() {
+				remove.Invisible()
+			}
+			if remove.Hovered() {
+				remove.TextColor(t.Danger)
+			}
+			remove.Children(func() {
+				ui.Icon(c, trashIcon).Size(12, 12)
+			})
+		})
+		// The DSN and the path sit under the way they belong to, their
+		// caption in front of the field.
+		switch {
+		case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWayPostgresql)):
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Padding(0, 0, 0, 24).Children(func() {
+				caption := ui.Text(c, "DSN:").FontSize(12).TextColor(t.TextMuted)
+				ui.TextInput(c, &backend.DSN).LabelledBy(caption).Placeholder("postgres://user:password@host:5432/dbname").Grow(1).MinWidth(0).MaxWidth(600).OnChange(edited)
+			})
+		case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWaySQLite)):
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Padding(0, 0, 0, 24).Children(func() {
+				caption := ui.Text(c, "Path:").FontSize(12).TextColor(t.TextMuted)
+				ui.TextInput(c, &backend.Path).LabelledBy(caption).Placeholder(defaultSQLitePath()).Grow(1).MinWidth(0).MaxWidth(600).OnChange(edited)
+			})
+		}
+	})
+}
+
+// addSearchBackend appends a backend the form lets the user configure, and
+// chooses it.
+func (a *app) addSearchBackend() {
+	a.config.Search.Backends = append(a.config.Search.Backends, searchBackend{
+		Way:   string(searchWayGmbd),
+		draft: true,
+	})
+	a.config.Search.Way = wayIndex(len(a.config.Search.Backends) - 1)
+	a.configErr = ""
+	a.configStatus = ""
+}
+
+// removeSearchBackend takes backend i out of the form, keeping search.way
+// on the backend it chose, or on a neighbour when that was the one removed.
+func (a *app) removeSearchBackend(i int) {
+	backends := a.config.Search.Backends
+	if i < 0 || i >= len(backends) {
+		return
+	}
+	backends = append(backends[:i], backends[i+1:]...)
+	a.config.Search.Backends = backends
+	chosen := int(a.config.Search.Way)
+	if chosen > i {
+		chosen--
+	}
+	if chosen >= len(backends) {
+		chosen = len(backends) - 1
+	}
+	if chosen < 0 {
+		chosen = 0
+	}
+	a.config.Search.Way = wayIndex(chosen)
+	a.configErr = ""
+	a.configStatus = ""
+}
+
 // saveConfig reads the form, applies its settings, and writes them to the
 // config file when there is one. A value it cannot read stays in the form
 // with a message; a write that fails keeps the applied settings and says
-// why.
+// why. A saved backend keeps the way it has: only a backend the form adds
+// chooses one.
 func (a *app) saveConfig() {
 	a.configErr = ""
 	a.configStatus = ""
@@ -405,20 +621,45 @@ func (a *app) saveConfig() {
 		a.configErr = "cell.height: " + err.Error()
 		return
 	}
-	way, err := parseSearchWay(a.config.Search.Way)
-	if err != nil {
-		a.configErr = "search.way: " + err.Error()
+	if len(a.config.Search.Backends) == 0 {
+		a.configErr = "search.backends: the search needs a backend"
 		return
 	}
-	backends := savedBackends(way, a.config.Search.Backends)
+	backends := append([]searchBackend(nil), a.config.Search.Backends...)
+	for i := range backends {
+		way, err := parseSearchWay(backends[i].Way)
+		if err != nil {
+			a.configErr = fmt.Sprintf("search.backends[%d].way: %v", i, err)
+			return
+		}
+		backends[i] = searchBackend{
+			Way:  string(way),
+			DSN:  strings.TrimSpace(backends[i].DSN),
+			Path: strings.TrimSpace(backends[i].Path),
+		}
+	}
+	index := int(a.config.Search.Way)
+	if index < 0 || index >= len(backends) {
+		a.configErr = fmt.Sprintf("search.way: %d is not the index of a backend", index)
+		return
+	}
+	way, err := parseSearchWay(backends[index].Way)
+	if err != nil {
+		a.configErr = fmt.Sprintf("search.backends[%d].way: %v", index, err)
+		return
+	}
 	a.pgDSN = ""
 	if way == searchWayPostgresql {
-		dsn, err := postgresDSN(backends)
+		dsn, err := postgresDSN(backends[index])
 		if err != nil {
 			a.configErr = "search.backends: " + err.Error()
 			return
 		}
 		a.pgDSN = dsn
+	}
+	a.sqlitePath = defaultSQLitePath()
+	if way == searchWaySQLite {
+		a.sqlitePath = sqlitePath(backends[index])
 	}
 	a.embed.SetConfig(a.config.Embed)
 
@@ -427,7 +668,7 @@ func (a *app) saveConfig() {
 			Width:  formatPixels(width),
 			Height: formatPixels(height),
 		},
-		Search: searchConfig{Way: string(way), Backends: backends},
+		Search: searchConfig{Way: wayIndex(index), Backends: backends},
 		Embed:  a.embed.Config(),
 	}
 	a.config = cfg

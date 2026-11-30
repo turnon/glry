@@ -19,7 +19,7 @@ A read-only image browser built with [MyGo](https://github.com/egoist/mygo) nati
 - `files/files.go` — the `files` package: reading folders, listing images, decoding thumbnails, and applying EXIF orientation.
 - `index.go` — indexing progress and the `Index` and `Index Recursively` context menu items of folders and images.
 - `remove.go` — the `Remove` context menu item: moving folders and images to the trash, taking them out of the index, and refreshing the folders view.
-- `config.go` — `~/.glry/config.json`: cell-size, search, and embedding settings, plus the config view's form. The search way is `gmbd`, `sqlite` or `postgresql`; the postgresql way adds `{"way": "postgresql", "dsn": "…"}` to `search.backends`.
+- `config.go` — `~/.glry/config.json`: cell-size, embedding, and search settings, plus the config view's form. `search.backends` lists the backends, each a way (`gmbd`, `sqlite` or `postgresql`), the `dsn` the postgresql way connects with, and the `path` of the sqlite way's database; `search.way` is the index of the chosen one. The form lists a radio before each backend, adds one below them, and removes one with the cross beside it; a backend added in the form chooses its way until it is saved, after which the way is fixed.
 
 ## Run
 
