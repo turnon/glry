@@ -433,11 +433,15 @@ func (a *app) showConfig() {
 	a.clearSingle()
 }
 
-// configSection is a titled group of the config form, which shows the
-// theme's hover fill under the pointer.
+// configSection is a titled group of the config form, which shows a line
+// under its title, indents its fields, and shows the theme's hover fill
+// under the pointer.
 func configSection(c *ui.Context, title string, fn func()) {
 	t := c.Theme()
-	section := ui.Fieldset(c, title, fn).Padding(12).Radius(t.Radius).FillWidth()
+	section := ui.Fieldset(c, title, func() {
+		ui.Divider(c)
+		ui.Column(c).Gap(t.Space(3)).Padding(0, 0, 0, t.Space(3)).Children(fn)
+	}).Padding(12).Radius(t.Radius).FillWidth()
 	if section.Hovered() {
 		section.Background(t.SurfaceHover)
 	}
