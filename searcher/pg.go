@@ -21,34 +21,47 @@ import (
 //
 // The tables mirror the sqlite way's: dirs holds each dir's path, and
 // images holds a name, a dir and a digest that identify a file, with the
-// vector a search ranks it by.
-var pgSchema = []string{
-	`create extension if not exists vector`,
-	`create table if not exists glry_dirs (
-		id bigserial primary key,
-		path text not null unique
-	)`,
-	fmt.Sprintf(`create table if not exists glry_images (
-		id bigserial primary key,
-		name text not null,
-		dir_id bigint not null references glry_dirs (id),
-		digest text not null,
-		vector vector(%d) not null
-	)`, VectorDims),
-	`create index if not exists glry_images_digest_idx on glry_images (digest)`,
-	`create index if not exists glry_images_dir_idx on glry_images (dir_id)`,
+// vector a search ranks it by, dimensions wide.
+func pgSchema(dimensions int) []string {
+	return []string{
+		`create extension if not exists vector`,
+		`create table if not exists glry_dirs (
+			id bigserial primary key,
+			path text not null unique
+		)`,
+		fmt.Sprintf(`create table if not exists glry_images (
+			id bigserial primary key,
+			name text not null,
+			dir_id bigint not null references glry_dirs (id),
+			digest text not null,
+			vector vector(%d) not null
+		)`, dimensions),
+		`create index if not exists glry_images_digest_idx on glry_images (digest)`,
+		`create index if not exists glry_images_dir_idx on glry_images (dir_id)`,
+	}
 }
 
 // Postgres is the postgresql search way: it keeps image embeddings in the
 // database DSN names and ranks them with pgvector.
 type Postgres struct {
-	// DSN is the database's connection string, EmbedQuery embeds a query
-	// for the vector table, and EmbedImages embeds an image for indexing.
-	// OnError reports why an index stopped, for a view to show.
+	// DSN is the database's connection string, and Dimensions the width of
+	// the vectors it stores, VectorDims when unset. EmbedQuery embeds a
+	// query for the vector table, and EmbedImages embeds an image for
+	// indexing. OnError reports why an index stopped, for a view to show.
 	DSN         string
+	Dimensions  int
 	EmbedQuery  func(string) ([]float32, error)
 	EmbedImages func(...string) ([][]float32, error)
 	OnError     func(error)
+}
+
+// dims returns the width of the vectors p stores, VectorDims when it names
+// none.
+func (p Postgres) dims() int {
+	if p.Dimensions > 0 {
+		return p.Dimensions
+	}
+	return VectorDims
 }
 
 // connect opens a connection to p's database and registers pgvector's
@@ -79,7 +92,7 @@ func (p Postgres) EnsureDB(ctx context.Context) error {
 		return fmt.Errorf("opening the postgresql database: %w", err)
 	}
 	defer conn.Close(ctx)
-	for _, statement := range pgSchema {
+	for _, statement := range pgSchema(p.dims()) {
 		if _, err := conn.Exec(ctx, statement); err != nil {
 			return fmt.Errorf("preparing the tables: %w", err)
 		}

@@ -51,8 +51,8 @@ func parseSearchWay(s string) (searchWay, error) {
 
 // settings is what the config file holds, once read: the size of a grid
 // cell, how the search view finds images, the backends it can choose from,
-// and the embedding service. backend is the index of the chosen one in
-// backends.
+// and the chosen backend's embedding service. backend is the index of the
+// chosen one in backends.
 type settings struct {
 	cell      cellSize
 	searchWay searchWay
@@ -71,11 +71,14 @@ func defaultSettings() settings {
 }
 
 // defaultBackends is the list a config without any backends uses: one
-// backend per way.
+// backend per way, each with the default embedding service.
 func defaultBackends() []searchBackend {
 	backends := make([]searchBackend, 0, len(searchWayNames))
 	for _, way := range searchWayNames {
-		backends = append(backends, searchBackend{Way: string(way)})
+		backends = append(backends, searchBackend{
+			Way:   string(way),
+			Embed: embedding.DefaultEmbedConfig(),
+		})
 	}
 	return backends
 }
@@ -99,12 +102,15 @@ func defaultCellSize() cellSize {
 }
 
 // configFile mirrors ~/.glry/config.json. Sizes are written with a px suffix, as
-// {"cell": {"height": "176px", "width": "176px"}}, and embed sits beside
-// cell and search.
+// {"cell": {"height": "176px", "width": "176px"}}, and every backend holds
+// the embed it searches with.
 type configFile struct {
-	Cell   cellConfig            `json:"cell"`
-	Search searchConfig          `json:"search"`
-	Embed  embedding.EmbedConfig `json:"embed"`
+	Cell   cellConfig   `json:"cell"`
+	Search searchConfig `json:"search"`
+	// Embed is where older configs kept one embedding service for every
+	// backend. A load applies it to the backends that name none, and a save
+	// writes each backend's own.
+	Embed *embedding.EmbedConfig `json:"embed,omitempty"`
 }
 
 type cellConfig struct {
@@ -114,8 +120,9 @@ type cellConfig struct {
 
 // searchConfig chooses how the search view finds images: backends lists
 // them in the order the form shows them, and Way is the index of the chosen
-// one in backends. The embed config beside it names the service that turns
-// a query into the vector the sqlite and postgresql ways match.
+// one in backends. Each backend holds the embed config that names the
+// service turning a query into the vector the sqlite and postgresql ways
+// match.
 type searchConfig struct {
 	Way      wayIndex        `json:"way"`
 	Backends []searchBackend `json:"backends,omitempty"`
@@ -172,14 +179,18 @@ func (s *searchConfig) UnmarshalJSON(data []byte) error {
 
 // searchBackend is one entry of search.backends: the way it serves, the
 // DSN the postgresql way connects with, the database file the sqlite way
-// owns, and whether the form added it and has yet to save it, which leaves
-// its way open to change.
+// owns, the embedding service it searches with, and whether the form added
+// it and has yet to save it, which leaves its way open to change.
 type searchBackend struct {
-	Way  string `json:"way"`
-	DSN  string `json:"dsn,omitempty"`
-	Path string `json:"path,omitempty"`
+	Way   string                `json:"way"`
+	DSN   string                `json:"dsn,omitempty"`
+	Path  string                `json:"path,omitempty"`
+	Embed embedding.EmbedConfig `json:"embed"`
 
 	draft bool
+	// dimensions is the form's text for Embed.Dimensions, which a load
+	// fills and a save reads.
+	dimensions string
 }
 
 // backendIndex returns the index of way's backend in backends, or 0 when
@@ -194,7 +205,8 @@ func backendIndex(backends []searchBackend, way searchWay) wayIndex {
 }
 
 // validBackends drops the backends whose way the app does not know, logging
-// each, and trims what they hold.
+// each, and trims what they hold, filling an embed's unset values from the
+// defaults.
 func validBackends(path string, backends []searchBackend) []searchBackend {
 	kept := make([]searchBackend, 0, len(backends))
 	for _, backend := range backends {
@@ -204,12 +216,25 @@ func validBackends(path string, backends []searchBackend) []searchBackend {
 			continue
 		}
 		kept = append(kept, searchBackend{
-			Way:  string(way),
-			DSN:  strings.TrimSpace(backend.DSN),
-			Path: strings.TrimSpace(backend.Path),
+			Way:   string(way),
+			DSN:   strings.TrimSpace(backend.DSN),
+			Path:  strings.TrimSpace(backend.Path),
+			Embed: backend.Embed.WithDefaults(),
 		})
 	}
 	return kept
+}
+
+// formBackends returns backends as the config form edits them, with each
+// embed's dimensions as text.
+func formBackends(backends []searchBackend) []searchBackend {
+	shown := make([]searchBackend, len(backends))
+	for i, backend := range backends {
+		backend.Embed = backend.Embed.WithDefaults()
+		backend.dimensions = strconv.Itoa(backend.Embed.Dimensions)
+		shown[i] = backend
+	}
+	return shown
 }
 
 // usableBackend returns the index of the first backend that can search: one
@@ -253,7 +278,6 @@ func defaultConfigFile() configFile {
 			Width:  fmt.Sprintf("%dpx", defaultCellWidth),
 		},
 		Search: searchConfig{Way: backendIndex(backends, searchWayGmbd), Backends: backends},
-		Embed:  embedding.DefaultEmbedConfig(),
 	}
 }
 
@@ -312,8 +336,19 @@ func loadConfig(path string) settings {
 		}
 	}
 	backends := cfg.Search.Backends
-	if len(backends) == 0 {
+	// A config written before each backend had its embed holds one beside
+	// search; the backends that name none take it. A config without
+	// backends gets its defaults after, so that they take it too.
+	missing := len(backends) == 0
+	if missing {
 		backends = defaultBackends()
+	}
+	if cfg.Embed != nil {
+		for i := range backends {
+			if missing || backends[i].Embed == (embedding.EmbedConfig{}) {
+				backends[i].Embed = *cfg.Embed
+			}
+		}
 	}
 	backends = validBackends(path, backends)
 	if len(backends) == 0 {
@@ -343,12 +378,7 @@ func loadConfig(path string) settings {
 	s.searchWay = way
 	s.backends = backends
 	s.backend = index
-	if cfg.Embed.URL != "" {
-		s.embed.URL = strings.TrimSpace(cfg.Embed.URL)
-	}
-	if cfg.Embed.Model != "" {
-		s.embed.Model = strings.TrimSpace(cfg.Embed.Model)
-	}
+	s.embed = backends[index].Embed
 	return s
 }
 
@@ -392,6 +422,24 @@ func parsePixels(s string) (float32, error) {
 	return float32(n), nil
 }
 
+// parseDimensions reads the form's text for an embed's dimensions, an empty
+// text leaving fallback. A width must be one the embedding service can
+// return.
+func parseDimensions(s string, fallback int) (int, error) {
+	v := strings.TrimSpace(s)
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not a number of dimensions", strings.TrimSpace(s))
+	}
+	if !embedding.ValidDimensions(n) {
+		return 0, fmt.Errorf("%q must be between 1 and 8192", strings.TrimSpace(s))
+	}
+	return n, nil
+}
+
 // loadSettings reads path's config, applies its settings, and fills the
 // config view's form with them.
 func (a *app) loadSettings(path string) {
@@ -406,15 +454,14 @@ func (a *app) loadSettings(path string) {
 	if s.searchWay == searchWaySQLite {
 		a.sqlitePath = sqlitePath(s.backends[s.backend])
 	}
-	a.setSearcher(s.searchWay)
 	a.embed.SetConfig(s.embed)
+	a.setSearcher(s.searchWay)
 	a.config = configFile{
 		Cell: cellConfig{
 			Width:  formatPixels(s.cell.width),
 			Height: formatPixels(s.cell.height),
 		},
-		Search: searchConfig{Way: s.backend, Backends: s.backends},
-		Embed:  a.embed.Config(),
+		Search: searchConfig{Way: s.backend, Backends: formBackends(s.backends)},
 	}
 	a.configErr = ""
 	if data, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(data))) > 0 && !json.Valid(data) {
@@ -448,12 +495,12 @@ func configSection(c *ui.Context, title string, fn func()) {
 }
 
 // configView edits the config file as a form: a section for each part of
-// config.json's cell, embed and search objects, in that order. The search
-// section lists every backend after a radio button, whose index the form
-// stores as search.way, and adds a backend below them.
+// config.json's cell and search objects, in that order. The search section
+// lists every backend after a radio button, whose index the form stores as
+// search.way, and adds a backend below them. Each backend shows the embed
+// it searches with.
 func (a *app) configView(c *ui.Context) {
 	t := c.Theme()
-	embedDefaults := embedding.DefaultEmbedConfig()
 	edited := func() {
 		a.configErr = ""
 		a.configStatus = ""
@@ -468,14 +515,6 @@ func (a *app) configView(c *ui.Context) {
 					})
 					ui.Field(c, "Height", func() {
 						ui.TextInput(c, &a.config.Cell.Height).Placeholder(formatPixels(defaultCellHeight)).FillWidth().MaxWidth(100).OnChange(edited)
-					})
-				})
-				configSection(c, "Embedding", func() {
-					ui.Field(c, "URL", func() {
-						ui.TextInput(c, &a.config.Embed.URL).Placeholder(embedDefaults.URL).FillWidth().MaxWidth(300).OnChange(edited)
-					})
-					ui.Field(c, "Model", func() {
-						ui.TextInput(c, &a.config.Embed.Model).Placeholder(embedDefaults.Model).FillWidth().MaxWidth(400).OnChange(edited)
 					})
 				})
 				configSection(c, "Search", func() {
@@ -509,12 +548,23 @@ func (a *app) configView(c *ui.Context) {
 	})
 }
 
+// backendSection is a titled group inside a backend, with a line under its
+// title, so that a backend's database settings and its embedding settings
+// read apart.
+func backendSection(c *ui.Context, title string, fn func()) {
+	ui.Fieldset(c, title, func() {
+		ui.Divider(c)
+		fn()
+	}).FillWidth()
+}
+
 // searchBackendField shows backend i of the form: the radio that chooses
-// it, its way, the cross that removes it, and, for the postgresql way, the
-// DSN it connects with. A backend the form added shows a select for its way
-// until a save fixes it.
+// it, the cross that removes it, the database it searches, and the embed it
+// searches with. A backend the form added shows a select for its way until
+// a save fixes it.
 func (a *app) searchBackendField(c *ui.Context, i int, edited func()) {
 	t := c.Theme()
+	embedDefaults := embedding.DefaultEmbedConfig()
 	backend := &a.config.Search.Backends[i]
 	name := strings.TrimSpace(backend.Way)
 	if name == "" {
@@ -526,15 +576,52 @@ func (a *app) searchBackendField(c *ui.Context, i int, edited func()) {
 		block.Background(t.SurfacePressed)
 	}
 	block.Children(func() {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		// The radio chooses the backend; its settings sit beside it as the
+		// backend's database and embedding sections.
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
 			ui.Radio(c, &a.config.Search.Way, wayIndex(i), "").Label("Use " + label).OnChange(edited)
-			ui.Text(c, "Way:").FontSize(12).TextColor(t.TextMuted)
-			if backend.draft {
-				ui.Select(c, &backend.Way, searchWayOptions()).Width(140).Label("Way of " + label).OnChange(edited)
-			} else {
-				ui.Text(c, name)
-			}
-			ui.Spacer(c)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
+				// The way and the database it connects with: the DSN of the
+				// postgresql way, or the file of the sqlite way.
+				backendSection(c, "Database", func() {
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "Way:").FontSize(12).TextColor(t.TextMuted)
+						if backend.draft {
+							ui.Select(c, &backend.Way, searchWayOptions()).Width(140).Label("Way of " + label).OnChange(edited)
+						} else {
+							ui.Text(c, name)
+						}
+					})
+					switch {
+					case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWayPostgresql)):
+						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+							caption := ui.Text(c, "DSN:").FontSize(12).TextColor(t.TextMuted)
+							ui.TextInput(c, &backend.DSN).LabelledBy(caption).Placeholder("postgres://user:password@host:5432/dbname").Grow(1).MinWidth(0).MaxWidth(600).OnChange(edited)
+						})
+					case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWaySQLite)):
+						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+							caption := ui.Text(c, "Path:").FontSize(12).TextColor(t.TextMuted)
+							ui.TextInput(c, &backend.Path).LabelledBy(caption).Placeholder(defaultSQLitePath()).Grow(1).MinWidth(0).MaxWidth(600).OnChange(edited)
+						})
+					}
+				})
+				// The embedding service: the address and model it asks, and
+				// the width of the vectors it returns.
+				backendSection(c, "Embedding", func() {
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						caption := ui.Text(c, "URL:").FontSize(12).TextColor(t.TextMuted)
+						ui.TextInput(c, &backend.Embed.URL).LabelledBy(caption).Placeholder(embedDefaults.URL).Grow(1).MinWidth(0).MaxWidth(300).OnChange(edited)
+					})
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						caption := ui.Text(c, "Model:").FontSize(12).TextColor(t.TextMuted)
+						ui.TextInput(c, &backend.Embed.Model).LabelledBy(caption).Placeholder(embedDefaults.Model).Grow(1).MinWidth(0).MaxWidth(400).OnChange(edited)
+					})
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						caption := ui.Text(c, "Dimensions:").FontSize(12).TextColor(t.TextMuted)
+						ui.TextInput(c, &backend.dimensions).LabelledBy(caption).Placeholder(strconv.Itoa(embedDefaults.Dimensions)).Grow(1).MinWidth(0).MaxWidth(100).OnChange(edited)
+					})
+				})
+			})
 			// The bin shows while the backend is under the pointer, so
 			// that the list stays quiet until a backend can be removed.
 			// It keeps its room while hidden, so that the backend does
@@ -552,29 +639,18 @@ func (a *app) searchBackendField(c *ui.Context, i int, edited func()) {
 				ui.Icon(c, trashIcon).Size(12, 12)
 			})
 		})
-		// The DSN and the path sit under the way they belong to, their
-		// caption in front of the field.
-		switch {
-		case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWayPostgresql)):
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Padding(0, 0, 0, 24).Children(func() {
-				caption := ui.Text(c, "DSN:").FontSize(12).TextColor(t.TextMuted)
-				ui.TextInput(c, &backend.DSN).LabelledBy(caption).Placeholder("postgres://user:password@host:5432/dbname").Grow(1).MinWidth(0).MaxWidth(600).OnChange(edited)
-			})
-		case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWaySQLite)):
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Padding(0, 0, 0, 24).Children(func() {
-				caption := ui.Text(c, "Path:").FontSize(12).TextColor(t.TextMuted)
-				ui.TextInput(c, &backend.Path).LabelledBy(caption).Placeholder(defaultSQLitePath()).Grow(1).MinWidth(0).MaxWidth(600).OnChange(edited)
-			})
-		}
 	})
 }
 
 // addSearchBackend appends a backend the form lets the user configure, and
 // chooses it.
 func (a *app) addSearchBackend() {
+	embed := embedding.DefaultEmbedConfig()
 	a.config.Search.Backends = append(a.config.Search.Backends, searchBackend{
-		Way:   string(searchWayGmbd),
-		draft: true,
+		Way:        string(searchWayGmbd),
+		Embed:      embed,
+		draft:      true,
+		dimensions: strconv.Itoa(embed.Dimensions),
 	})
 	a.config.Search.Way = wayIndex(len(a.config.Search.Backends) - 1)
 	a.configErr = ""
@@ -636,10 +712,18 @@ func (a *app) saveConfig() {
 			a.configErr = fmt.Sprintf("search.backends[%d].way: %v", i, err)
 			return
 		}
+		embed := backends[i].Embed.WithDefaults()
+		dimensions, err := parseDimensions(backends[i].dimensions, embed.Dimensions)
+		if err != nil {
+			a.configErr = fmt.Sprintf("search.backends[%d].embed.dimensions: %v", i, err)
+			return
+		}
+		embed.Dimensions = dimensions
 		backends[i] = searchBackend{
-			Way:  string(way),
-			DSN:  strings.TrimSpace(backends[i].DSN),
-			Path: strings.TrimSpace(backends[i].Path),
+			Way:   string(way),
+			DSN:   strings.TrimSpace(backends[i].DSN),
+			Path:  strings.TrimSpace(backends[i].Path),
+			Embed: embed,
 		}
 	}
 	index := int(a.config.Search.Way)
@@ -665,7 +749,7 @@ func (a *app) saveConfig() {
 	if way == searchWaySQLite {
 		a.sqlitePath = sqlitePath(backends[index])
 	}
-	a.embed.SetConfig(a.config.Embed)
+	a.embed.SetConfig(backends[index].Embed)
 
 	cfg := configFile{
 		Cell: cellConfig{
@@ -673,9 +757,11 @@ func (a *app) saveConfig() {
 			Height: formatPixels(height),
 		},
 		Search: searchConfig{Way: wayIndex(index), Backends: backends},
-		Embed:  a.embed.Config(),
 	}
-	a.config = cfg
+	a.config = configFile{
+		Cell:   cfg.Cell,
+		Search: searchConfig{Way: cfg.Search.Way, Backends: formBackends(backends)},
+	}
 	a.setCellSize(cellSize{width: width, height: height})
 	a.setSearcher(way)
 	if a.configPath == "" {

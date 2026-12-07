@@ -19,11 +19,11 @@ import (
 )
 
 // The sqlite search way keeps image embeddings in ~/.glry/db.sqlite and ranks
-// them with sqlite-vec. A query is embedded by the service configured in
-// embed, then matched against the stored vectors.
+// them with sqlite-vec. A query is embedded by the backend's embedding
+// service, then matched against the stored vectors.
 const (
-	// VectorDims is the width of the images.vector column, the width the
-	// embedding service returns.
+	// VectorDims is the width of the images.vector column when the backend
+	// names none, the width the embedding service returns by default.
 	VectorDims = 768
 	// sqliteMaxK is the largest k a vec0 KNN query accepts, and so the
 	// furthest a page can reach.
@@ -37,33 +37,47 @@ const (
 	sqliteBusyTimeout = 5000
 )
 
-// sqliteSchema creates the dirs and images tables on a new database. The id
-// columns auto-increment, so an indexer can insert a dir's path and an
-// image's name, dir_id, digest and vector alone.
-var sqliteSchema = []string{
-	`create table if not exists dirs (
-		id integer primary key,
-		path text not null unique
-	)`,
-	fmt.Sprintf(`create virtual table if not exists images using vec0(
-		id integer primary key,
-		name text,
-		dir_id integer,
-		digest text,
-		vector float[%d]
-	)`, VectorDims),
+// sqliteSchema creates the dirs and images tables on a new database, with a
+// vector column dimensions wide. The id columns auto-increment, so an
+// indexer can insert a dir's path and an image's name, dir_id, digest and
+// vector alone.
+func sqliteSchema(dimensions int) []string {
+	return []string{
+		`create table if not exists dirs (
+			id integer primary key,
+			path text not null unique
+		)`,
+		fmt.Sprintf(`create virtual table if not exists images using vec0(
+			id integer primary key,
+			name text,
+			dir_id integer,
+			digest text,
+			vector float[%d]
+		)`, dimensions),
+	}
 }
 
 // SQLite is the sqlite search way: it keeps image embeddings in Path and
 // ranks them with sqlite-vec.
 type SQLite struct {
-	// Path is the database, EmbedQuery embeds a query for the vector table,
-	// and EmbedImages embeds an image for indexing. OnError reports why an
-	// index stopped, for a view to show.
+	// Path is the database, and Dimensions the width of the vectors it
+	// stores, VectorDims when unset. EmbedQuery embeds a query for the
+	// vector table, and EmbedImages embeds an image for indexing. OnError
+	// reports why an index stopped, for a view to show.
 	Path        string
+	Dimensions  int
 	EmbedQuery  func(string) ([]float32, error)
 	EmbedImages func(...string) ([][]float32, error)
 	OnError     func(error)
+}
+
+// dims returns the width of the vectors s stores, VectorDims when it names
+// none.
+func (s SQLite) dims() int {
+	if s.Dimensions > 0 {
+		return s.Dimensions
+	}
+	return VectorDims
 }
 
 // dsn is the DSN of s's database. WAL lets a search read the database while
@@ -335,7 +349,7 @@ func (s SQLite) EnsureDB() error {
 		return fmt.Errorf("opening %s: %w", path, err)
 	}
 	defer db.Close()
-	for _, statement := range sqliteSchema {
+	for _, statement := range sqliteSchema(s.dims()) {
 		if _, err := db.Exec(statement); err != nil {
 			return fmt.Errorf("creating the tables in %s: %w", path, err)
 		}

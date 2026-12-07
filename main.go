@@ -199,8 +199,8 @@ type app struct {
 	sqlitePath string
 	pgDSN      string
 
-	// embed is the service that embeds a search query or the images the
-	// sqlite way indexes.
+	// embed is the chosen backend's service: it embeds a search query or
+	// the images the sqlite and postgresql ways index.
 	embed embedding.Embedding
 
 	searchQuery    string

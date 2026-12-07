@@ -1,5 +1,5 @@
 // Package embedding talks to the Ollama-compatible embedding service the
-// app's sqlite search way stores its vectors from: a text or a
+// app's vector search ways store their vectors from: a text or a
 // base64-encoded image goes in, and one vector per input comes out.
 package embedding
 
@@ -19,9 +19,10 @@ const (
 	// defaultModel is the model the app asks for unless configured
 	// otherwise.
 	defaultModel = "embeddinggemma-2:440m-bf16-text-vision"
-	// dimensions is the width of the vectors the app asks for, and so of
-	// the images.vector column it stores them in.
-	dimensions = 768
+	// DefaultDimensions is the width of the vectors the app asks for, and
+	// so of the vector column it stores them in, unless configured
+	// otherwise.
+	DefaultDimensions = 768
 	// queryPrefix is what the embedding model expects before a search
 	// query.
 	queryPrefix = "task: search result | query: "
@@ -32,28 +33,42 @@ const (
 	maxBody = 8 << 20
 )
 
-// EmbedConfig is the address and model of an embedding service, as the
-// config file holds them.
+// EmbedConfig is the address, model and vector width of an embedding
+// service, as the config file holds them.
 type EmbedConfig struct {
-	URL   string `json:"url"`
-	Model string `json:"model"`
+	URL        string `json:"url"`
+	Model      string `json:"model"`
+	Dimensions int    `json:"dimensions"`
 }
 
 // DefaultEmbedConfig returns the service the app starts with.
 func DefaultEmbedConfig() EmbedConfig {
-	return EmbedConfig{URL: defaultURL, Model: defaultModel}
+	return EmbedConfig{URL: defaultURL, Model: defaultModel, Dimensions: DefaultDimensions}
+}
+
+// ValidDimensions reports whether n can be the width of an embedding.
+func ValidDimensions(n int) bool {
+	return n >= 1 && n <= 8192
+}
+
+// WithDefaults returns c with its unset values filled from the defaults.
+func (c EmbedConfig) WithDefaults() EmbedConfig {
+	e := Embedding{}
+	e.SetConfig(c)
+	return e.Config()
 }
 
 // Embedding is a configured embedding service.
 type Embedding struct {
 	embedURL   string
 	embedModel string
+	dimensions int
 }
 
 // Default returns the embedding service the app starts with.
 func Default() Embedding {
 	c := DefaultEmbedConfig()
-	return Embedding{embedURL: c.URL, embedModel: c.Model}
+	return Embedding{embedURL: c.URL, embedModel: c.Model, dimensions: c.Dimensions}
 }
 
 // URL returns the service's address, the default if it is unset.
@@ -73,17 +88,27 @@ func (e Embedding) Model() string {
 	return e.embedModel
 }
 
-// Config returns the service's address and model, with the defaults filled
-// in for unset values.
-func (e Embedding) Config() EmbedConfig {
-	return EmbedConfig{URL: e.URL(), Model: e.Model()}
+// Dimensions returns the width of the vectors the service is asked for,
+// the default if it is unset.
+func (e Embedding) Dimensions() int {
+	if !ValidDimensions(e.dimensions) {
+		return DefaultDimensions
+	}
+	return e.dimensions
 }
 
-// SetConfig sets the service's address and model. Blank values leave them
-// unset, and so the defaults.
+// Config returns the service's address, model and dimensions, with the
+// defaults filled in for unset values.
+func (e Embedding) Config() EmbedConfig {
+	return EmbedConfig{URL: e.URL(), Model: e.Model(), Dimensions: e.Dimensions()}
+}
+
+// SetConfig sets the service's address, model and dimensions. Blank or
+// invalid values leave them unset, and so the defaults.
 func (e *Embedding) SetConfig(c EmbedConfig) {
 	e.SetURL(c.URL)
 	e.SetModel(c.Model)
+	e.SetDimensions(c.Dimensions)
 }
 
 // SetURL sets the service's address. A blank address leaves it unset, and
@@ -96,6 +121,15 @@ func (e *Embedding) SetURL(url string) {
 // unset, and so the default.
 func (e *Embedding) SetModel(model string) {
 	e.embedModel = strings.TrimSpace(model)
+}
+
+// SetDimensions sets the width of the vectors the service is asked for. A
+// width outside ValidDimensions's range leaves it unset, and so the default.
+func (e *Embedding) SetDimensions(n int) {
+	if !ValidDimensions(n) {
+		n = 0
+	}
+	e.dimensions = n
 }
 
 // Query embeds a search query, prefixed as the model expects, and returns
@@ -153,7 +187,7 @@ func (e *Embedding) embed(input any) ([][]float32, error) {
 	body, err := json.Marshal(embedRequest{
 		Model:      e.Model(),
 		Input:      input,
-		Dimensions: dimensions,
+		Dimensions: e.Dimensions(),
 	})
 	if err != nil {
 		return nil, err
@@ -189,9 +223,9 @@ func (e *Embedding) embed(input any) ([][]float32, error) {
 		}
 	}
 	for _, vector := range vectors {
-		if len(vector) != dimensions {
+		if len(vector) != e.Dimensions() {
 			return nil, fmt.Errorf("the embedding has %d dimensions, want %d",
-				len(vector), dimensions)
+				len(vector), e.Dimensions())
 		}
 	}
 	return vectors, nil

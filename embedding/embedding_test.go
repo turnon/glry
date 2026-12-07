@@ -13,7 +13,7 @@ func embedAnswer(t *testing.T, w http.ResponseWriter, n int) {
 	t.Helper()
 	vectors := make([][]float32, n)
 	for i := range vectors {
-		vectors[i] = make([]float32, dimensions)
+		vectors[i] = make([]float32, DefaultDimensions)
 		vectors[i][0] = float32(i + 1)
 	}
 	body, err := json.Marshal(map[string][][]float32{"embeddings": vectors})
@@ -43,11 +43,44 @@ func TestQueryEmbedsPrefixedText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Model != "test-embed" || got.Dimensions != dimensions || got.Input != queryPrefix+"red car" {
+	if got.Model != "test-embed" || got.Dimensions != DefaultDimensions || got.Input != queryPrefix+"red car" {
 		t.Errorf("the query was embedded as %+v", got)
 	}
-	if len(vector) != dimensions || vector[0] != 1 {
+	if len(vector) != DefaultDimensions || vector[0] != 1 {
 		t.Errorf("Query returned a vector of %d, want the service's", len(vector))
+	}
+}
+
+// A configured width asks the service for that many dimensions, and the
+// vectors it returns must be that wide.
+func TestDimensionsConfiguresTheVectorWidth(t *testing.T) {
+	var got embedRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("reading the embed request: %v", err)
+		}
+		vectors := [][]float32{make([]float32, 512)}
+		body, err := json.Marshal(map[string][][]float32{"embeddings": vectors})
+		if err != nil {
+			t.Errorf("writing the embed answer: %v", err)
+			return
+		}
+		w.Write(body)
+	}))
+	defer srv.Close()
+
+	e := Default()
+	e.SetURL(srv.URL)
+	e.SetDimensions(512)
+	vector, err := e.Query("red car")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Dimensions != 512 || len(vector) != 512 {
+		t.Errorf("the query asked for %d dimensions and got %d, want 512", got.Dimensions, len(vector))
+	}
+	if e.Dimensions() != 512 || e.Config().Dimensions != 512 {
+		t.Errorf("the service's dimensions are %d and %d, want 512", e.Dimensions(), e.Config().Dimensions)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -62,8 +63,13 @@ func TestLoadConfigCreatesDefaultFile(t *testing.T) {
 			t.Errorf("default config backend %d is %q, want %q", i, cfg.Search.Backends[i].Way, way)
 		}
 	}
-	if cfg.Embed != embedding.DefaultEmbedConfig() {
-		t.Errorf("default config embed is %+v", cfg.Embed)
+	if cfg.Embed != nil {
+		t.Errorf("the default config keeps a top-level embed %+v", cfg.Embed)
+	}
+	for i, backend := range cfg.Search.Backends {
+		if backend.Embed != embedding.DefaultEmbedConfig() {
+			t.Errorf("default config backend %d embeds with %+v", i, backend.Embed)
+		}
 	}
 }
 
@@ -112,7 +118,7 @@ func TestParsePixels(t *testing.T) {
 // name as the index of that way's backend.
 func TestLoadConfigReadsNamedSearchWay(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	cfg := `{"search":{"way":"sqlite"},"embed":{"url":"http://example.test/embed","model":"m"}}`
+	cfg := `{"search":{"way":"sqlite"},"embed":{"url":"http://example.test/embed","model":"m","dimensions":512}}`
 	if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -123,8 +129,46 @@ func TestLoadConfigReadsNamedSearchWay(t *testing.T) {
 	if settings.backend != backendIndex(settings.backends, searchWaySQLite) {
 		t.Errorf("search.way chose backend %d, want sqlite's", settings.backend)
 	}
-	if settings.embed.URL != "http://example.test/embed" || settings.embed.Model != "m" {
-		t.Errorf("embed settings are %q/%q", settings.embed.URL, settings.embed.Model)
+	if settings.embed.URL != "http://example.test/embed" || settings.embed.Model != "m" || settings.embed.Dimensions != 512 {
+		t.Errorf("embed settings are %+v, want the older config's", settings.embed)
+	}
+}
+
+// Every backend holds its own embedding service, and the chosen backend's
+// is the one the app applies.
+func TestLoadConfigReadsBackendEmbeds(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := `{"search":{"way":1,"backends":[
+		{"way":"gmbd","embed":{"url":"http://gmbd.test/embed","model":"g","dimensions":512}},
+		{"way":"sqlite","embed":{"url":"http://sqlite.test/embed","model":"s","dimensions":1024}}
+	]}}`
+	if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settings := loadConfig(path)
+	if settings.backend != 1 {
+		t.Fatalf("search.way chose backend %d, want 1", settings.backend)
+	}
+	want := embedding.EmbedConfig{URL: "http://sqlite.test/embed", Model: "s", Dimensions: 1024}
+	if settings.embed != want {
+		t.Errorf("the chosen embed is %+v, want %+v", settings.embed, want)
+	}
+	if got := settings.backends[0].Embed; got.URL != "http://gmbd.test/embed" || got.Model != "g" || got.Dimensions != 512 {
+		t.Errorf("the gmbd backend embeds with %+v", got)
+	}
+}
+
+// A backend that leaves its embed values out takes the defaults for them.
+func TestLoadConfigFillsUnsetEmbedValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := `{"search":{"way":0,"backends":[{"way":"gmbd","embed":{"model":"m"}}]}}`
+	if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settings := loadConfig(path)
+	want := embedding.EmbedConfig{URL: embedding.DefaultEmbedConfig().URL, Model: "m", Dimensions: embedding.DefaultDimensions}
+	if settings.backends[0].Embed != want {
+		t.Errorf("the backend embeds with %+v, want %+v", settings.backends[0].Embed, want)
 	}
 }
 
@@ -237,7 +281,7 @@ func TestSaveConfigAppliesPostgresqlBackend(t *testing.T) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		t.Fatalf("the saved config is not JSON: %v\n%s", err, data)
 	}
-	want := searchBackend{Way: "postgresql", DSN: "postgres://example.test/glry"}
+	want := searchBackend{Way: "postgresql", DSN: "postgres://example.test/glry", Embed: embedding.DefaultEmbedConfig()}
 	if cfg.Search.Way != 0 || len(cfg.Search.Backends) != 1 || cfg.Search.Backends[0] != want {
 		t.Errorf("the saved config is %+v, want the postgresql backend at 0", cfg.Search)
 	}
@@ -267,17 +311,23 @@ func TestSaveConfigAppliesSearchWay(t *testing.T) {
 	a := syncApp(t.TempDir())
 	path := filepath.Join(t.TempDir(), "config.json")
 	a.configPath = path
+	backends := defaultBackends()
+	for i := range backends {
+		if backends[i].Way == string(searchWaySQLite) {
+			backends[i].Embed = embedding.EmbedConfig{URL: "http://example.test/embed", Model: "m", Dimensions: 512}
+		}
+	}
 	a.config = configFile{
 		Cell:   cellConfig{Height: "20px", Width: "15px"},
-		Search: searchConfigWith(searchWaySQLite, nil),
-		Embed:  embedding.EmbedConfig{URL: "http://example.test/embed", Model: "m"},
+		Search: searchConfigWith(searchWaySQLite, backends),
 	}
 	a.saveConfig()
 	if a.configErr != "" {
 		t.Fatalf("saving the config failed: %s", a.configErr)
 	}
-	if _, ok := a.searcher.(searcher.SQLite); !ok || a.embed.URL() != "http://example.test/embed" || a.embed.Model() != "m" {
-		t.Errorf("the config applied %+v", a.searcher)
+	sq, ok := a.searcher.(searcher.SQLite)
+	if !ok || a.embed.URL() != "http://example.test/embed" || a.embed.Model() != "m" || a.embed.Dimensions() != 512 || sq.Dimensions != 512 {
+		t.Errorf("the config applied %+v with embed %+v", a.searcher, a.embed.Config())
 	}
 	if a.cellWidth != 15 || a.cellHeight != 20 {
 		t.Errorf("the config applied cell %v×%v", a.cellWidth, a.cellHeight)
@@ -294,7 +344,8 @@ func TestSaveConfigAppliesSearchWay(t *testing.T) {
 		t.Fatalf("the saved config is not JSON: %v\n%s", err, data)
 	}
 	wantWay := backendIndex(cfg.Search.Backends, searchWaySQLite)
-	if cfg.Cell.Width != "15px" || cfg.Cell.Height != "20px" || cfg.Search.Way != wantWay || cfg.Embed.URL != "http://example.test/embed" || cfg.Embed.Model != "m" {
+	embed := cfg.Search.Backends[wantWay].Embed
+	if cfg.Cell.Width != "15px" || cfg.Cell.Height != "20px" || cfg.Search.Way != wantWay || embed.URL != "http://example.test/embed" || embed.Model != "m" || embed.Dimensions != 512 {
 		t.Errorf("the saved config is %+v", cfg)
 	}
 }
@@ -323,6 +374,27 @@ func TestSaveConfigRejectsUnknownBackendWay(t *testing.T) {
 	}
 }
 
+// The embed's dimensions are a number of the width the service can return.
+func TestSaveConfigRejectsBadDimensions(t *testing.T) {
+	a := syncApp(t.TempDir())
+	a.config = defaultConfigFile()
+	a.config.Search.Backends[0].dimensions = "wide"
+	a.saveConfig()
+	if a.configErr != `search.backends[0].embed.dimensions: "wide" is not a number of dimensions` {
+		t.Errorf("the config error is %q", a.configErr)
+	}
+	if a.configStatus != "" {
+		t.Errorf("a rejected config reports %q", a.configStatus)
+	}
+
+	a.config = defaultConfigFile()
+	a.config.Search.Backends[0].dimensions = "0"
+	a.saveConfig()
+	if a.configErr != `search.backends[0].embed.dimensions: "0" must be between 1 and 8192` {
+		t.Errorf("the config error is %q", a.configErr)
+	}
+}
+
 func TestSaveConfigRejectsBadCellSize(t *testing.T) {
 	a := syncApp(t.TempDir())
 	a.config = defaultConfigFile()
@@ -342,26 +414,47 @@ func TestConfigViewEditsTheForm(t *testing.T) {
 	a.loadSettings(path)
 	a.showConfig()
 	tt := ui.NewTester(a.view, 900, 600)
-	for _, text := range []string{"Cell", "Embedding", "Search", "Width", "Height", "Way:", "URL", "Model", "gmbd", "sqlite", "postgresql", "DSN:", "Path:", "Add backend", "Save"} {
+	for _, text := range []string{"Cell", "Search", "Database", "Embedding", "Width", "Height", "Way:", "URL:", "Model:", "Dimensions:", "gmbd", "sqlite", "postgresql", "DSN:", "Path:", "Add backend", "Save"} {
 		if !tt.HasText(text) {
 			t.Errorf("the config form does not show %q: %q", text, tt.Texts())
 		}
 	}
-	// The sections come in cell, embedding, search order.
+	// The sections come in cell, search order.
 	cell, ok := tt.AccessByRole(ui.RoleGroup, "Cell")
 	if !ok {
 		t.Fatal("the config form does not show the Cell section")
-	}
-	embed, ok := tt.AccessByRole(ui.RoleGroup, "Embedding")
-	if !ok {
-		t.Fatal("the config form does not show the Embedding section")
 	}
 	search, ok := tt.AccessByRole(ui.RoleGroup, "Search")
 	if !ok {
 		t.Fatal("the config form does not show the Search section")
 	}
-	if !(cell.Bounds.Y < embed.Bounds.Y && embed.Bounds.Y < search.Bounds.Y) {
-		t.Errorf("the sections sit at %v, %v and %v, not cell, embedding, search", cell.Bounds.Y, embed.Bounds.Y, search.Bounds.Y)
+	if !(cell.Bounds.Y < search.Bounds.Y) {
+		t.Errorf("the sections sit at %v and %v, not cell, search", cell.Bounds.Y, search.Bounds.Y)
+	}
+	// Each backend splits its own settings into a database section and an
+	// embedding section, in that order.
+	database, ok := tt.AccessByRole(ui.RoleGroup, "Database")
+	if !ok {
+		t.Fatal("the config form does not show a Database section")
+	}
+	embed, ok := tt.AccessByRole(ui.RoleGroup, "Embedding")
+	if !ok {
+		t.Fatal("the config form does not show an Embedding section")
+	}
+	if !(database.Bounds.Y < embed.Bounds.Y) {
+		t.Errorf("the backend sections sit at %v and %v, not database, embedding", database.Bounds.Y, embed.Bounds.Y)
+	}
+	// The choice sits beside the section titles, without a label of its
+	// own.
+	if slices.Contains(tt.Texts(), "backend 1 (gmbd)") {
+		t.Errorf("the backend still shows its label: %q", tt.Texts())
+	}
+	choice, ok := tt.Find("Use backend 1 (gmbd)")
+	if !ok {
+		t.Fatal("the config form does not show the backend's radio")
+	}
+	if choice.X >= database.Bounds.X {
+		t.Errorf("the choice sits at %v, not before the Database section at %v", choice.X, database.Bounds.X)
 	}
 	if err := tt.Click("Width"); err != nil {
 		t.Fatal(err)
@@ -430,7 +523,7 @@ func TestConfigAddsAndRemovesBackends(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	a.loadSettings(path)
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 900)
+	tt := ui.NewTester(a.view, 900, 1600)
 
 	if err := tt.Click("Add backend"); err != nil {
 		t.Fatal(err)
@@ -492,7 +585,7 @@ func TestConfigShowsDSNForPostgresqlBackends(t *testing.T) {
 	a := syncApp(t.TempDir())
 	a.loadSettings(filepath.Join(t.TempDir(), "config.json"))
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 900)
+	tt := ui.NewTester(a.view, 900, 1600)
 
 	if _, ok := tt.Find("DSN:"); !ok {
 		t.Fatalf("the postgresql backend shows no DSN field: %q", tt.Texts())
@@ -598,6 +691,41 @@ func TestConfigEditsSQLitePath(t *testing.T) {
 	}
 }
 
+// The dimensions field edits the chosen backend's embed, which a save
+// applies and writes.
+func TestConfigEditsBackendDimensions(t *testing.T) {
+	a := syncApp(t.TempDir())
+	path := filepath.Join(t.TempDir(), "config.json")
+	a.loadSettings(path)
+	a.showConfig()
+	tt := ui.NewTester(a.view, 900, 900)
+	if err := tt.Click("Dimensions:"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("512")
+	if err := tt.Click("Save"); err != nil {
+		t.Fatal(err)
+	}
+	if a.configErr != "" || a.configStatus != "Saved." {
+		t.Fatalf("saving the form reports %q / %q", a.configErr, a.configStatus)
+	}
+	if a.embed.Dimensions() != 512 {
+		t.Errorf("the form saved %d dimensions, want 512", a.embed.Dimensions())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("the config was not written: %v", err)
+	}
+	var cfg configFile
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatalf("the saved config is not JSON: %v\n%s", err, data)
+	}
+	if got := cfg.Search.Backends[0].Embed.Dimensions; got != 512 {
+		t.Errorf("the saved config embeds at %d dimensions, want 512", got)
+	}
+}
+
 func TestConfigInputWidths(t *testing.T) {
 	a := syncApp(t.TempDir())
 	a.loadSettings(filepath.Join(t.TempDir(), "config.json"))
@@ -610,8 +738,9 @@ func TestConfigInputWidths(t *testing.T) {
 	}{
 		{"Width", ui.RoleTextField, 100},
 		{"Height", ui.RoleTextField, 100},
-		{"URL", ui.RoleTextField, 300},
-		{"Model", ui.RoleTextField, 400},
+		{"URL:", ui.RoleTextField, 300},
+		{"Model:", ui.RoleTextField, 400},
+		{"Dimensions:", ui.RoleTextField, 100},
 		{"Path:", ui.RoleTextField, 600},
 		{"DSN:", ui.RoleTextField, 600},
 	} {

@@ -474,6 +474,7 @@ func (a *app) setSearcher(way searchWay) {
 	case searchWaySQLite:
 		a.searcher = searcher.SQLite{
 			Path:        a.sqlitePath,
+			Dimensions:  a.embed.Dimensions(),
 			EmbedQuery:  a.embed.Query,
 			EmbedImages: a.embed.Images,
 			OnError:     a.indexFailed,
@@ -481,6 +482,7 @@ func (a *app) setSearcher(way searchWay) {
 	case searchWayPostgresql:
 		a.searcher = searcher.Postgres{
 			DSN:         a.pgDSN,
+			Dimensions:  a.embed.Dimensions(),
 			EmbedQuery:  a.embed.Query,
 			EmbedImages: a.embed.Images,
 			OnError:     a.indexFailed,
