@@ -27,6 +27,96 @@ func syncApp(root string) *app {
 	return a
 }
 
+// cleanRequested spots the option that cleans the backend instead of
+// opening the window, among the folder and any other arguments.
+func TestCleanRequested(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"/tmp/photos"}, false},
+		{[]string{"--clean"}, true},
+		{[]string{"-clean"}, true},
+		{[]string{"/tmp/photos", "--clean"}, true},
+	} {
+		if got := cleanRequested(test.args); got != test.want {
+			t.Errorf("cleanRequested(%q) is %v, want %v", test.args, got, test.want)
+		}
+	}
+}
+
+// The --clean option cleans the backend the config chooses, as the app's
+// own index would: the dirs and images the machine no longer has go, and
+// the rest stay.
+func TestCleanIndexCleansConfiguredBackend(t *testing.T) {
+	dir := t.TempDir()
+	keptDir := filepath.Join(dir, "Kept")
+	goneDir := filepath.Join(dir, "Gone")
+	partialDir := filepath.Join(dir, "Partial")
+	for _, d := range []string{keptDir, goneDir, partialDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(keptDir, "keep.png")
+	gone := filepath.Join(goneDir, "gone.png")
+	here := filepath.Join(partialDir, "here.png")
+	missing := filepath.Join(partialDir, "missing.png")
+	writePNG(t, keep, indexColor(1))
+	writePNG(t, gone, indexColor(2))
+	writePNG(t, here, indexColor(3))
+
+	dbPath := filepath.Join(dir, "db.sqlite")
+	insertIndexedPaths(t, dbPath, keep, gone, here, missing)
+	// The whole Gone folder is missing, while Partial only lost one image.
+	if err := os.RemoveAll(goneDir); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := fmt.Sprintf(`{"search":{"way":1,"backends":[{"way":"gmbd"},{"way":"sqlite","path":%q}]}}`, dbPath)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var results []searcher.CleanResult
+	err := cleanIndex(cfgPath, func(result searcher.CleanResult) {
+		results = append(results, result)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := indexedPaths(t, dbPath)
+	want := []string{here, keep}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("the cleaned index holds %v, want %v", got, want)
+	}
+	wantResults := []searcher.CleanResult{
+		{Path: goneDir, Removed: 1},
+		{Path: partialDir, Removed: 1},
+	}
+	if !slices.Equal(results, wantResults) {
+		t.Errorf("cleaning reported %v, want %v", results, wantResults)
+	}
+}
+
+// The clean report names each dir it touched and how many images it removed
+// from it, marking the count when the output can show it.
+func TestWriteCleanResult(t *testing.T) {
+	result := searcher.CleanResult{Path: "/photos/Trips", Removed: 3}
+	var plain, marked bytes.Buffer
+	writeCleanResult(&plain, result, false)
+	writeCleanResult(&marked, result, true)
+	if got, want := plain.String(), "/photos/Trips 3\n"; got != want {
+		t.Errorf("the clean report is %q, want %q", got, want)
+	}
+	if got, want := marked.String(), "/photos/Trips \x1b[1m3\x1b[0m\n"; got != want {
+		t.Errorf("the highlighted clean report is %q, want %q", got, want)
+	}
+}
+
 // gmbdAt makes the app search through the gmbd service at url.
 func gmbdAt(a *app, url string) {
 	a.gmbdURL = url
@@ -58,7 +148,8 @@ func (s *pageSearcher) Index(path string, recursive bool) (chan searcher.Progres
 	return nil, nil
 }
 
-func (s *pageSearcher) Remove(path string) error { return nil }
+func (s *pageSearcher) Remove(path string) error                      { return nil }
+func (s *pageSearcher) Clean(report func(searcher.CleanResult)) error { return nil }
 
 func singleViewNow(t *testing.T, a *app) *tagView {
 	t.Helper()

@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -179,6 +180,119 @@ func TestIndexSkipsImageWhoseEmbeddingFails(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("the database holds %d images, want the one that embedded", count)
+	}
+}
+
+// Clean deletes the dirs the machine no longer has with their images, and
+// then the images whose file is gone, leaving the rest of the database as
+// it was.
+func TestSQLiteCleanDropsMissingDirsAndImages(t *testing.T) {
+	root := t.TempDir()
+	keptDir := filepath.Join(root, "Kept")
+	goneDir := filepath.Join(root, "Gone")
+	partialDir := filepath.Join(root, "Partial")
+	for _, dir := range []string{keptDir, goneDir, partialDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePNG(t, filepath.Join(keptDir, "keep.png"), indexColor(1))
+	writePNG(t, filepath.Join(goneDir, "gone.png"), indexColor(2))
+	writePNG(t, filepath.Join(partialDir, "here.png"), indexColor(3))
+
+	dbPath := filepath.Join(root, "db.sqlite")
+	s := SQLite{Path: dbPath}
+	if err := s.EnsureDB(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vector := SQLite{}.vectorJSON(make([]float32, VectorDims))
+	insertIndexed(t, db, "keep.png", keptDir, "a", vector)
+	insertIndexed(t, db, "gone.png", goneDir, "b", vector)
+	insertIndexed(t, db, "here.png", partialDir, "c", vector)
+	insertIndexed(t, db, "missing.png", partialDir, "d", vector)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The whole Gone folder is missing, while Partial only lost one image.
+	if err := os.RemoveAll(goneDir); err != nil {
+		t.Fatal(err)
+	}
+	var results []CleanResult
+	err = s.Clean(func(result CleanResult) {
+		results = append(results, result)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantResults := []CleanResult{
+		{Path: goneDir, Removed: 1},
+		{Path: partialDir, Removed: 1},
+	}
+	if !slices.Equal(results, wantResults) {
+		t.Errorf("cleaning reported %v, want %v", results, wantResults)
+	}
+
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var dirs []string
+	rows, err := db.Query(`select path from dirs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		dirs = append(dirs, path)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(dirs)
+	wantDirs := []string{keptDir, partialDir}
+	slices.Sort(wantDirs)
+	if !slices.Equal(dirs, wantDirs) {
+		t.Errorf("the cleaned database holds the dirs %v, want %v", dirs, wantDirs)
+	}
+
+	var images []string
+	rows, err = db.Query(`select d.path || '/' || i.name from images i join dirs d on d.id = i.dir_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		images = append(images, path)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(images)
+	wantImages := []string{
+		filepath.Join(keptDir, "keep.png"),
+		filepath.Join(partialDir, "here.png"),
+	}
+	slices.Sort(wantImages)
+	if !slices.Equal(images, wantImages) {
+		t.Errorf("the cleaned database holds the images %v, want %v", images, wantImages)
 	}
 }
 

@@ -111,3 +111,9 @@ func (g Gmbd) Index(path string, recursive bool) (chan Progress, error) {
 func (g Gmbd) Remove(path string) error {
 	return fmt.Errorf("the gmbd search way cannot remove images from its index")
 }
+
+// Clean is not available from the gmbd search way: the service keeps its own
+// index.
+func (g Gmbd) Clean(report func(CleanResult)) error {
+	return fmt.Errorf("the gmbd search way cannot clean its index")
+}

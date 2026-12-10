@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"image"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -735,7 +736,53 @@ func defaultRoot() string {
 	return "."
 }
 
+// cleanRequested reports whether the command line asks to clean the
+// configured backend's index, as --clean does, rather than open the window.
+func cleanRequested(args []string) bool {
+	for _, arg := range args {
+		if arg == "--clean" || arg == "-clean" {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanIndex cleans the backend the config at path chooses, reporting each
+// dir it cleans as it goes.
+func cleanIndex(path string, report func(searcher.CleanResult)) error {
+	a := newApp("")
+	a.loadSettings(path)
+	return a.searcher.Clean(report)
+}
+
+// writeCleanResult writes one dir's report as its path and how many images
+// were removed, highlighting the number when the output can show it.
+func writeCleanResult(w io.Writer, result searcher.CleanResult, highlight bool) {
+	count := fmt.Sprintf("%d", result.Removed)
+	if highlight {
+		count = "\x1b[1m" + count + "\x1b[0m"
+	}
+	fmt.Fprintf(w, "%s %s\n", result.Path, count)
+}
+
+// stdoutIsTerminal reports whether the clean report goes to a terminal,
+// where the removed count can be highlighted.
+func stdoutIsTerminal() bool {
+	info, err := os.Stdout.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
 func main() {
+	if cleanRequested(os.Args[1:]) {
+		highlight := stdoutIsTerminal()
+		err := cleanIndex(configPath(), func(result searcher.CleanResult) {
+			writeCleanResult(os.Stdout, result, highlight)
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	a := newApp(defaultRoot())
 	a.loadSettings(configPath())
 	mygo.App.WhenReady(func() {

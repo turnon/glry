@@ -356,6 +356,98 @@ func (p Postgres) Remove(path string) error {
 	return nil
 }
 
+// Clean deletes the dirs and images the database holds that this machine no
+// longer has, reporting what it removed from each dir as it goes. A dir that
+// is gone takes its images with it, then the images whose file is gone are
+// deleted too.
+func (p Postgres) Clean(report func(CleanResult)) error {
+	ctx := context.Background()
+	if err := p.EnsureDB(ctx); err != nil {
+		return err
+	}
+	conn, err := p.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(ctx)
+
+	dirs, err := p.dirs(ctx, conn)
+	if err != nil {
+		return fmt.Errorf("reading the dirs: %w", err)
+	}
+	for _, id := range cleanDirIDs(dirs) {
+		path := dirs[id]
+		gone, err := pathGone(path)
+		if err != nil {
+			return err
+		}
+		if !gone {
+			continue
+		}
+		var removed int
+		if err := conn.QueryRow(ctx, `select count(*) from glry_images where dir_id = $1`, id).Scan(&removed); err != nil {
+			return fmt.Errorf("counting the images of %s in the postgresql database: %w", path, err)
+		}
+		if _, err := conn.Exec(ctx, `delete from glry_images where dir_id = $1`, id); err != nil {
+			return fmt.Errorf("removing the images of %s from the postgresql database: %w", path, err)
+		}
+		if _, err := conn.Exec(ctx, `delete from glry_dirs where id = $1`, id); err != nil {
+			return fmt.Errorf("removing %s from the postgresql database: %w", path, err)
+		}
+		delete(dirs, id)
+		reportClean(report, CleanResult{Path: path, Removed: removed})
+	}
+
+	// Read every image's row before deleting any, as the deletions must not
+	// run while the table's rows are being read. The dirs left are on this
+	// machine, so an image's path is its dir's path and its name.
+	type pgCleanImage struct {
+		id    int64
+		name  string
+		dirID int64
+	}
+	rows, err := conn.Query(ctx, `select id, name, dir_id from glry_images`)
+	if err != nil {
+		return fmt.Errorf("reading the images: %w", err)
+	}
+	images := map[int64][]pgCleanImage{}
+	for rows.Next() {
+		var image pgCleanImage
+		if err := rows.Scan(&image.id, &image.name, &image.dirID); err != nil {
+			rows.Close()
+			return fmt.Errorf("reading the images: %w", err)
+		}
+		images[image.dirID] = append(images[image.dirID], image)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("reading the images: %w", err)
+	}
+	for _, id := range cleanDirIDs(dirs) {
+		dir := dirs[id]
+		removed := 0
+		for _, image := range images[id] {
+			path := filepath.Join(dir, image.name)
+			gone, err := pathGone(path)
+			if err != nil {
+				return err
+			}
+			if !gone {
+				continue
+			}
+			if _, err := conn.Exec(ctx, `delete from glry_images where id = $1`, image.id); err != nil {
+				return fmt.Errorf("removing %s from the postgresql database: %w", path, err)
+			}
+			removed++
+		}
+		if removed > 0 {
+			reportClean(report, CleanResult{Path: dir, Removed: removed})
+		}
+	}
+	return nil
+}
+
 // ensureDir returns the id of the dir at path, adding it when the database
 // has not seen it before. The upsert's update lets RETURNING give back the
 // row's id whether the insert added it or the conflict found it.

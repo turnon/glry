@@ -13,8 +13,8 @@ A read-only image browser built with [MyGo](https://github.com/egoist/mygo) nati
 - `searcher/files.go` — the image formats the embedding service reads, recognizing a query that names a local image, and listing the images a path's index adds.
 - `searcher/gmbd.go` — the `gmbd` search way: the HTTP request to the gmbd service at `http://localhost:8500`; it searches text only, so image queries report why, and keeps its own index.
 - `searcher/searcher.go` — the `searcher` package: the `Searcher` interface the search view asks, a search page's size, and its results and index progress.
-- `searcher/sqlite.go` — the `sqlite` search way: the sqlite-vec database at `~/.glry/db.sqlite`, the nearest-image queries, embedding a query image when the query is a local image, and indexing folders or images into it or removing them from it.
-- `searcher/pg.go` — the `postgresql` search way: the pgvector database its DSN names, the nearest-image queries, and the same indexing and removal as the sqlite way, for an index shared between machines.
+- `searcher/sqlite.go` — the `sqlite` search way: the sqlite-vec database at `~/.glry/db.sqlite`, the nearest-image queries, embedding a query image when the query is a local image, and indexing folders or images into it, removing them from it, or cleaning out the ones the machine no longer has.
+- `searcher/pg.go` — the `postgresql` search way: the pgvector database its DSN names, the nearest-image queries, and the same indexing, removal and cleaning as the sqlite way, for an index shared between machines.
 - `embedding/embedding.go` — the `embedding` package: the embedding service, query text and base64 images in, vectors out, with its address, model and vector dimensions.
 - `files/files.go` — the `files` package: reading folders, listing images, decoding thumbnails, and applying EXIF orientation.
 - `index.go` — indexing progress and the `Index` and `Index Recursively` context menu items of folders and images.
@@ -26,6 +26,7 @@ A read-only image browser built with [MyGo](https://github.com/egoist/mygo) nati
 ```sh
 go tool mygo dev        # builds and launches glry Dev.app
 go run . [folder]       # one-off run, starting at folder or the default one
+go run . --clean        # cleans the configured backend's index, printing each dir and its count
 go tool mygo build      # writes to ./build
 ```
 

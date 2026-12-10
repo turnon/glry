@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"sort"
 )
 
 // PageSize is how many images a search page holds.
@@ -28,13 +29,43 @@ type Progress struct {
 	Done, Total, Skipped int
 }
 
+// CleanResult is what Clean removed from one dir: how many of its images it
+// deleted, and the dir itself when it was gone. A dir that is gone and held
+// no images still has a result, with none removed.
+type CleanResult struct {
+	Path    string
+	Removed int
+}
+
+// reportClean tells report what Clean removed, when the caller asked for
+// the reports.
+func reportClean(report func(CleanResult), result CleanResult) {
+	if report != nil {
+		report(result)
+	}
+}
+
+// cleanDirIDs returns dirs' ids sorted by their paths, so that Clean reports
+// them in the same order every run.
+func cleanDirIDs(dirs map[int64]string) []int64 {
+	ids := make([]int64, 0, len(dirs))
+	for id := range dirs {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return dirs[ids[i]] < dirs[ids[j]] })
+	return ids
+}
+
 // Searcher is a search way: it finds the images matching a query within a
 // scope, one page at a time, indexes the images at a path, those under a
-// folder too when recursive, and removes a path from its index.
+// folder too when recursive, removes a path from its index, and cleans out
+// the paths its machine no longer holds, reporting what it removed as it
+// goes.
 type Searcher interface {
 	Search(query, scope string, page int) ([]Result, int, error)
 	Index(path string, recursive bool) (chan Progress, error)
 	Remove(path string) error
+	Clean(report func(CleanResult)) error
 }
 
 // queryVector embeds query: the local image it names, else its text with

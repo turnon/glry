@@ -36,7 +36,8 @@ func (s *scoredSearcher) Index(path string, recursive bool) (chan searcher.Progr
 	return nil, nil
 }
 
-func (s *scoredSearcher) Remove(path string) error { return nil }
+func (s *scoredSearcher) Remove(path string) error                      { return nil }
+func (s *scoredSearcher) Clean(report func(searcher.CleanResult)) error { return nil }
 
 // result is an image of dir with a score, as a search result.
 func result(dir, name string, score float64) searchResult {

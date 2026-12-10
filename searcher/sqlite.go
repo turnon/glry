@@ -467,6 +467,110 @@ func (s SQLite) Remove(path string) error {
 	return nil
 }
 
+// Clean deletes the dirs and images the database holds that this machine no
+// longer has, reporting what it removed from each dir as it goes. A dir that
+// is gone takes its images with it, then the images whose file is gone are
+// deleted too.
+func (s SQLite) Clean(report func(CleanResult)) error {
+	if err := s.EnsureDB(); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", s.dsn())
+	if err != nil {
+		return fmt.Errorf("opening %s: %w", s.Path, err)
+	}
+	defer db.Close()
+
+	dirs, err := s.dirs(db)
+	if err != nil {
+		return fmt.Errorf("reading the dirs of %s: %w", s.Path, err)
+	}
+	for _, id := range cleanDirIDs(dirs) {
+		path := dirs[id]
+		gone, err := pathGone(path)
+		if err != nil {
+			return err
+		}
+		if !gone {
+			continue
+		}
+		var removed int
+		if err := db.QueryRow(`select count(*) from images where dir_id = ?`, id).Scan(&removed); err != nil {
+			return fmt.Errorf("counting the images of %s in %s: %w", path, s.Path, err)
+		}
+		if _, err := db.Exec(`delete from images where dir_id = ?`, id); err != nil {
+			return fmt.Errorf("removing the images of %s from %s: %w", path, s.Path, err)
+		}
+		if _, err := db.Exec(`delete from dirs where id = ?`, id); err != nil {
+			return fmt.Errorf("removing %s from %s: %w", path, s.Path, err)
+		}
+		delete(dirs, id)
+		reportClean(report, CleanResult{Path: path, Removed: removed})
+	}
+
+	// Read every image's row before deleting any, as the deletions must not
+	// run while the table's rows are being read. The dirs left are on this
+	// machine, so an image's path is its dir's path and its name.
+	type sqliteCleanImage struct {
+		id    int64
+		name  string
+		dirID int64
+	}
+	rows, err := db.Query(`select id, name, dir_id from images`)
+	if err != nil {
+		return fmt.Errorf("reading the images of %s: %w", s.Path, err)
+	}
+	images := map[int64][]sqliteCleanImage{}
+	for rows.Next() {
+		var image sqliteCleanImage
+		if err := rows.Scan(&image.id, &image.name, &image.dirID); err != nil {
+			rows.Close()
+			return fmt.Errorf("reading the images of %s: %w", s.Path, err)
+		}
+		images[image.dirID] = append(images[image.dirID], image)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return fmt.Errorf("reading the images of %s: %w", s.Path, err)
+	}
+	for _, id := range cleanDirIDs(dirs) {
+		dir := dirs[id]
+		removed := 0
+		for _, image := range images[id] {
+			path := filepath.Join(dir, image.name)
+			gone, err := pathGone(path)
+			if err != nil {
+				return err
+			}
+			if !gone {
+				continue
+			}
+			if _, err := db.Exec(`delete from images where id = ?`, image.id); err != nil {
+				return fmt.Errorf("removing %s from %s: %w", path, s.Path, err)
+			}
+			removed++
+		}
+		if removed > 0 {
+			reportClean(report, CleanResult{Path: dir, Removed: removed})
+		}
+	}
+	return nil
+}
+
+// pathGone reports whether path is absent from this machine. A path that
+// cannot be read for another reason is an error, so that a permission
+// problem does not erase its record.
+func pathGone(path string) (bool, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return true, nil
+		}
+		return false, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return false, nil
+}
+
 // ensureDir returns the id of the dir at path, adding it when the database
 // has not seen it before. The upsert's update lets RETURNING give back the
 // row's id whether the insert added it or the conflict found it.

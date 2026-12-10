@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -371,5 +372,79 @@ func TestPostgresRemoveFolder(t *testing.T) {
 	}
 	if len(paths) != 1 || paths[0] != kept {
 		t.Errorf("after removing %s the database holds %v, want %s alone", trips, paths, kept)
+	}
+}
+
+// Clean deletes the dirs the machine no longer has with their images, and
+// then the images whose file is gone, leaving the rest of the database as
+// it was.
+func TestPostgresCleanDropsMissingDirsAndImages(t *testing.T) {
+	p, conn := pgTestSearcher(t)
+	root := t.TempDir()
+	keptDir := filepath.Join(root, "Kept")
+	goneDir := filepath.Join(root, "Gone")
+	partialDir := filepath.Join(root, "Partial")
+	for _, dir := range []string{keptDir, goneDir, partialDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := filepath.Join(keptDir, "keep.png")
+	if err := os.WriteFile(keep, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	here := filepath.Join(partialDir, "here.png")
+	if err := os.WriteFile(here, []byte("here"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pgInsert(t, conn, keptDir, "keep.png", 1)
+	pgInsert(t, conn, goneDir, "gone.png", 0.9)
+	pgInsert(t, conn, partialDir, "here.png", 0.8)
+	pgInsert(t, conn, partialDir, "missing.png", 0.7)
+
+	// The whole Gone folder is missing, while Partial only lost one image.
+	if err := os.RemoveAll(goneDir); err != nil {
+		t.Fatal(err)
+	}
+	var results []CleanResult
+	err := p.Clean(func(result CleanResult) {
+		results = append(results, result)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantResults := []CleanResult{
+		{Path: goneDir, Removed: 1},
+		{Path: partialDir, Removed: 1},
+	}
+	if !slices.Equal(results, wantResults) {
+		t.Errorf("cleaning reported %v, want %v", results, wantResults)
+	}
+
+	rows, err := conn.Query(context.Background(), `select d.path || '/' || i.name from glry_images i join glry_dirs d on d.id = i.dir_id order by i.name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 2 || paths[0] != here || paths[1] != keep {
+		t.Errorf("the cleaned database holds %v, want %s and %s", paths, here, keep)
+	}
+	var dirs int
+	if err := conn.QueryRow(context.Background(), `select count(*) from glry_dirs`).Scan(&dirs); err != nil {
+		t.Fatal(err)
+	}
+	if dirs != 2 {
+		t.Errorf("the cleaned database holds %d dirs, want 2", dirs)
 	}
 }

@@ -136,7 +136,8 @@ func (s *queueIndexSearcher) Index(path string, recursive bool) (chan searcher.P
 	return progress, nil
 }
 
-func (s *queueIndexSearcher) Remove(path string) error { return nil }
+func (s *queueIndexSearcher) Remove(path string) error                      { return nil }
+func (s *queueIndexSearcher) Clean(report func(searcher.CleanResult)) error { return nil }
 
 // galleryRightClick right-clicks the folders view's cell named name, not
 // the tree row that shows the same folder.
