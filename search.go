@@ -424,7 +424,7 @@ func (a *app) searchResultCell(gen uint64, m gridModel, result searchResult, wid
 	a.bindGridCell(m, cell, p.path)
 	cell.Children(func() {
 		ui.Show(func() bool { return p.img.Get() != nil }, func() {
-			ui.Image(p.img).Fit(ui.Contain).Style(s.Grow(1), s.MinHeight(0))
+			ui.Image(p.img).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0))
 		}, func() {
 			a.requestThumb(func() bool { return gen == a.searchGen }, p)
 			ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center)).Children(func() {

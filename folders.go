@@ -337,7 +337,7 @@ func (a *app) photoCell(m gridModel, p *photo) {
 	a.bindGridCell(m, cell, p.path)
 	cell.Children(func() {
 		ui.Show(func() bool { return p.img.Get() != nil }, func() {
-			ui.Image(p.img).Fit(ui.Contain).Style(s.Grow(1), s.MinHeight(0))
+			ui.Image(p.img).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0))
 		}, func() {
 			// A guarded job: only the cells the grid builds, which are
 			// those in view, ask for their thumbnail, and only once.
@@ -352,7 +352,7 @@ func (a *app) photoCell(m gridModel, p *photo) {
 		})
 		if showMeta {
 			ui.Column().Style(s.Gap(1), s.Width(s.Fill)).Children(func() {
-				ui.Text(photoDimensions(p)).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.TextAlign(s.Center))
+				ui.Text(func() string { return photoDimensions(p) }).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.TextAlign(s.Center))
 				ui.Text(byteSize(p.size)).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.TextAlign(s.Center))
 			})
 		}
@@ -378,10 +378,12 @@ func (a *app) bindGridCell(m gridModel, cell ui.Element, path string) {
 	})
 }
 
-// photoDimensions names a photo's width and height in pixels.
+// photoDimensions names a photo's width and height in pixels, as the
+// signal its thumbnail's decode updates tells them.
 func photoDimensions(p *photo) string {
-	if p.width > 0 && p.height > 0 {
-		return fmt.Sprintf("%d × %d", p.width, p.height)
+	dims := p.dims.Get()
+	if dims[0] > 0 && dims[1] > 0 {
+		return fmt.Sprintf("%d × %d", dims[0], dims[1])
 	}
 	return "— × —"
 }

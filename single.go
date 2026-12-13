@@ -1013,7 +1013,7 @@ func (a *app) loadSingle() {
 				a.singleImg = ui.NewBitmap(img)
 			}
 			if p.width == 0 || p.height == 0 {
-				p.width, p.height = width, height
+				p.setDimensions(width, height)
 			}
 			a.bumpSingle()
 		})

@@ -69,7 +69,8 @@ const (
 
 // photo is an image in the folder shown, with its thumbnail once decoded.
 // img follows the decoded picture, so that the cell showing it updates as
-// it lands; failed tells that it could not be decoded.
+// it lands; dims follows the picture's size, which the cell shows once it
+// is decoded; failed tells that it could not be decoded.
 type photo struct {
 	path, name string
 	size       int64
@@ -77,6 +78,7 @@ type photo struct {
 	height     int
 	state      thumbState
 	img        *ui.Signal[ui.ImageSource]
+	dims       *ui.Signal[[2]int]
 	failed     *ui.Signal[bool]
 }
 
@@ -86,8 +88,15 @@ func newPhoto(path, name string, size int64) *photo {
 		name:   name,
 		size:   size,
 		img:    ui.NewSignal[ui.ImageSource](nil).OwnedWrite(),
+		dims:   ui.NewSignal([2]int{}).OwnedWrite(),
 		failed: ui.NewSignal(false).OwnedWrite(),
 	}
+}
+
+// setDimensions records the picture's size, telling the cells showing it.
+func (p *photo) setDimensions(width, height int) {
+	p.width, p.height = width, height
+	p.dims.Set([2]int{width, height})
 }
 
 // folderItem is an item of the folders view: a subfolder or an image of
@@ -705,7 +714,7 @@ func (a *app) requestThumb(valid func() bool, p *photo) {
 				return
 			}
 			p.state = thumbReady
-			p.width, p.height = width, height
+			p.setDimensions(width, height)
 			if svg != nil {
 				p.img.Set(svg)
 			} else if img != nil {

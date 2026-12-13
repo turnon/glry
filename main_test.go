@@ -199,6 +199,24 @@ func writePNGSize(t *testing.T, path string, w, h int, c color.Color) {
 	}
 }
 
+// writeSplitPNG writes a picture whose left half is red and right half
+// blue, which tells how much of it a cell shows: fitted whole, both show;
+// cropped to its first pixels, only red does.
+func writeSplitPNG(t *testing.T, path string, w, h int) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	mid := w / 2
+	draw.Draw(img, image.Rect(0, 0, mid, h), &image.Uniform{C: color.RGBA{R: 255, A: 255}}, image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(mid, 0, w, h), &image.Uniform{C: color.RGBA{B: 255, A: 255}}, image.Point{}, draw.Src)
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestViewShowsFolderImages(t *testing.T) {
 	root := t.TempDir()
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
@@ -252,6 +270,67 @@ func TestViewShowsFolderImages(t *testing.T) {
 	}
 	if !tt.HasText("No image opened") {
 		t.Errorf("an empty folder has no single image state: %q", tt.Texts())
+	}
+}
+
+// A thumbnail fits the room its cell leaves for it rather than drawing at
+// the bitmap's own size, cropped by the cell's edge.
+func TestFolderThumbnailFitsItsCell(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "split.png")
+	writeSplitPNG(t, path, 400, 200)
+
+	a := syncApp(root)
+	tt := newTester(t, a.view, 1000, 640)
+	for range 3 {
+		tt.Frame()
+	}
+	cell := a.folderPick.handles[path].Bounds()
+	shot := tt.Image()
+	var red, blue int
+	for y := int(cell.Y) + 2; y < int(cell.Y+cell.H)-2; y++ {
+		for x := int(cell.X) + 2; x < int(cell.X+cell.W)-2; x++ {
+			r, g, b, _ := shot.At(x, y).RGBA()
+			r, g, b = r>>8, g>>8, b>>8
+			switch {
+			case r > 200 && g < 80 && b < 80:
+				red++
+			case b > 200 && r < 80 && g < 80:
+				blue++
+			}
+		}
+	}
+	if red+blue < 1000 || red < blue/2 || blue < red/2 {
+		t.Errorf("the thumbnail shows %d red and %d blue pixels in its cell %v, want both halves of the picture", red, blue, cell)
+	}
+}
+
+// The dimensions a cell shows follow its thumbnail's decode, which lands
+// after the cell was first built.
+func TestFolderImageDimensionsFollowTheThumbnail(t *testing.T) {
+	root := t.TempDir()
+	writePNGSize(t, filepath.Join(root, "wide.png"), 140, 90, color.RGBA{G: 255, A: 255})
+
+	a := newApp(root)
+	var jobs []func()
+	a.async = func(fn func()) { jobs = append(jobs, fn) }
+	a.start()
+	tt := newTester(t, a.view, 900, 600)
+	tt.Frame()
+	if tt.HasText("140 × 90") {
+		t.Fatalf("the dimensions show before the thumbnail decoded: %q", tt.Texts())
+	}
+	for len(jobs) > 0 {
+		job := jobs[0]
+		jobs = jobs[1:]
+		job()
+		tt.Frame()
+	}
+	for range 2 {
+		tt.Frame()
+	}
+	if !tt.HasText("140 × 90") {
+		t.Errorf("the dimensions do not follow the decoded thumbnail: %q", tt.Texts())
 	}
 }
 
