@@ -13,6 +13,9 @@ type indexTarget struct {
 	recursive bool
 }
 
+// touchIndex tells the view that the index's progress changed.
+func (a *app) touchIndex() { a.indexRev.Update(func(n int) int { return n + 1 }) }
+
 // startIndex adds path to the chosen search backend's index on a goroutine,
 // counting the images it reports as it goes. A folder indexes its own images
 // alone, or the images of the folders under it too when recursive. An index
@@ -23,9 +26,11 @@ func (a *app) startIndex(path string, recursive bool) {
 		return
 	}
 	a.removeErr = "" // the index takes the notice from the last removal
+	a.touchRemove()
 	target := indexTarget{path: path, recursive: recursive}
 	if a.indexRunning {
 		a.indexQueue = append(a.indexQueue, target)
+		a.touchIndex()
 		return
 	}
 	a.beginIndex(target)
@@ -41,11 +46,13 @@ func (a *app) beginIndex(target indexTarget) {
 	a.indexSkipped = 0
 	a.indexRunning = true
 	a.indexErr = ""
+	a.touchIndex()
 	progress, err := a.searcher.Index(target.path, target.recursive)
 	if err != nil {
 		a.indexRunning = false
 		a.indexErr = err.Error()
 		a.indexQueue = nil
+		a.touchIndex()
 		return
 	}
 	a.async(func() {
@@ -60,6 +67,7 @@ func (a *app) beginIndex(target indexTarget) {
 				a.indexCount = n
 				a.indexTotal = total
 				a.indexSkipped = skipped
+				a.touchIndex()
 			})
 		}
 		a.post(func() {
@@ -68,6 +76,7 @@ func (a *app) beginIndex(target indexTarget) {
 			}
 			a.indexCount = done
 			a.indexRunning = false
+			a.touchIndex()
 			if a.indexErr != "" {
 				a.indexQueue = nil
 				return
@@ -95,6 +104,7 @@ func (a *app) indexFailed(err error) {
 		}
 		a.indexRunning = false
 		a.indexErr = err.Error()
+		a.touchIndex()
 	})
 }
 
@@ -102,15 +112,17 @@ func (a *app) indexFailed(err error) {
 // adds each folder's own images, and, for a folder, Index Recursively adds
 // the images of the folders under it too.
 func (a *app) indexMenuItems(m *ui.Menu, paths []string, dir bool) {
-	if m.Item("Index").Chosen() {
+	m.Item("Index").OnClick(func() {
 		for _, p := range paths {
 			a.startIndex(p, false)
 		}
-	}
-	if dir && m.Item("Index Recursively").Chosen() {
-		for _, p := range paths {
-			a.startIndex(p, true)
-		}
+	})
+	if dir {
+		m.Item("Index Recursively").OnClick(func() {
+			for _, p := range paths {
+				a.startIndex(p, true)
+			}
+		})
 	}
 }
 

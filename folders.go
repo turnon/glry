@@ -5,48 +5,83 @@ import (
 	"path/filepath"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *app) sidebar(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Fill().Background(t.Surface).Children(func() {
-		// The rows' width follows their labels, which the previous frame
-		// laid out: apply the width measured from them, and ask for the
-		// frame that measures the rows this one builds.
-		width := a.treeRowWidth(c)
-		if width != a.treeRowW {
-			a.treeRowW = width
-			c.Invalidate()
-		}
-		outline := ui.Outline(c, &a.tree, []string{a.root}, a.children, func(dir string) {
-			a.treeRow(c, dir)
-		}).Grow(1).Padding(6).RowWidth(width)
-		if outline.Changed() && a.dirRow >= 0 && a.dirRow < a.tree.Rows() {
-			a.selectDir(a.tree.Item(a.dirRow))
-			c.Invalidate()
-		}
-		a.applyPendingTreeSelection(c)
+// dynKey is what the folders view makes its content anew for: the state
+// the folder is in, and the size of its cells.
+type dynKey struct {
+	status folderStatus
+	cells  int
+}
+
+func (a *app) sidebar() {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
+		tree := ui.Tree(
+			func() []string {
+				a.treeRev.Get()
+				return []string{a.root}
+			},
+			func(dir string) string { return dir },
+			a.children,
+			func(dir string, r ui.TreeRow) { a.treeRow(r, dir) },
+		).Select(a.treeSel).
+			Expanded(a.treeOpen).
+			RowLabel(func(dir string) string { return rootName(dir) }).
+			Label("Folders").
+			Style(s.Grow(1), s.Padding(6))
+		tree.RowWidth(func() float64 { return float64(a.treeRowWidth()) })
+		a.treeEl = tree
+		// A folder chosen in the tree shows its images and opens, as
+		// choosing it in the folders view does.
+		ui.Watch(a.treeSel.Get, func(dir, _ string) {
+			if dir != "" && dir != a.selected {
+				a.selectDir(dir)
+			}
+		})
+		// The folder the folders view chose scrolls into view once the
+		// tree built its row.
+		ui.Effect(func() {
+			a.treeRev.Get()
+			_ = a.treeOpen.Len()
+			path := a.pendingTreePath
+			if path == "" || a.treeEl == nil {
+				return
+			}
+			i := a.treeRowIndex(path)
+			if i < 0 {
+				return
+			}
+			a.pendingTreePath = ""
+			a.treeEl.ScrollTo(i, 0)
+		})
 	})
 }
 
-func (a *app) treeRow(c *ui.Context, dir string) {
-	t := c.Theme()
-	icon := t.TextMuted
-	if dir == a.selected {
-		// The chosen row draws on the accent, where only its text shows.
-		icon = t.AccentText
-	}
-	row := ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center)
+func (a *app) treeRow(r ui.TreeRow, dir string) {
+	row := r.Element()
 	menu := func(m *ui.Menu) {
 		a.indexMenuItem(m, dir, true)
-		a.removeMenuItem(c, m, dir, true)
+		a.removeMenuItem(m, dir, true)
 	}
-	row.Children(func() {
-		ui.Icon(c, folderIcon).Size(treeIconSize, treeIconSize).TextColor(icon)
-		ui.Text(c, rootName(dir)).SingleLine().ContextMenu(menu)
-	})
 	row.ContextMenu(menu)
+	row.Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+			ui.Icon(folderIcon).Style(
+				s.Width(treeIconSize), s.Height(treeIconSize),
+				s.TextColor(func() s.Color {
+					if a.treeSel.Get() == dir {
+						// The chosen row draws on the accent, where only
+						// its text shows.
+						return s.Palette.AccentText
+					}
+					return s.Palette.TextMuted
+				}),
+			)
+			ui.Text(rootName(dir)).Style(s.SingleLine(true)).ContextMenu(menu)
+		})
+	})
 }
 
 // treeIconSize is the size of a tree row's folder icon, and treeIconGap
@@ -57,93 +92,131 @@ const (
 )
 
 // treeRowWidth is the least width of the tree's rows that shows every
-// label whole: the outline scrolls sideways only when one does not fit
-// the sidebar. The room around a label is that of a row: its padding,
-// its indentation and arrow, and the folder icon.
-func (a *app) treeRowWidth(c *ui.Context) float32 {
-	t := c.Theme()
-	// The outline's indent, Space(4) while OutlineState.Indent is zero.
-	indent := t.Space(4)
-	pad, gap := t.Space(2), t.Space(1)
-	arrow := t.Space(4)
+// label whole: the tree scrolls sideways only when one does not fit the
+// sidebar. The room around a label is that of a row: its padding, its
+// indentation and arrow, and the folder icon.
+func (a *app) treeRowWidth() float32 {
+	a.treeRev.Get()
+	_ = a.treeOpen.Len()
+	// The tree's indent, arrow, and the row's padding and gap.
+	const (
+		indent = 16
+		arrow  = 16
+		pad    = 8
+		gap    = 4
+	)
 	widest := float32(0)
-	for i := 0; i < a.tree.Rows(); i++ {
-		depth := float32(a.tree.Depth(i))
-		w := 2*pad + arrow + treeIconSize + treeIconGap + gap
-		if depth > 0 {
-			// Indented rows give the indent and the arrow their gap too.
-			w += depth*indent + gap
+	var walk func(items []string, depth int)
+	walk = func(items []string, depth int) {
+		for _, item := range items {
+			w := 2*pad + arrow + gap + treeIconSize + treeIconGap + float32(depth)*indent
+			w += a.treeLabelWidth(rootName(item))
+			widest = max(widest, w)
+			if a.treeOpen.PeekHas(item) {
+				walk(a.dirs[item], depth+1)
+			}
 		}
-		w += a.treeLabelWidth(c, rootName(a.tree.Item(i)))
-		widest = max(widest, w)
 	}
+	walk([]string{a.root}, 0)
 	// A little more than measured, so that rounding never trims a label.
 	return widest + 1
 }
 
 // treeLabelWidth is how wide name draws in a tree row, measured once.
-func (a *app) treeLabelWidth(c *ui.Context, name string) float32 {
+func (a *app) treeLabelWidth(name string) float32 {
 	if w, ok := a.nameWidths[name]; ok {
 		return w
 	}
-	w, _ := c.MeasureText(0, ui.Span{Text: name})
-	a.nameWidths[name] = w
-	return w
+	l := ui.ShapeText(name, s.Of(), 0)
+	a.nameWidths[name] = l.Width
+	return l.Width
 }
 
-func (a *app) folders(c *ui.Context) {
-	t := c.Theme()
+// folderStatusNow is what the folders view shows, following what the
+// folder loads.
+func (a *app) folderStatusNow() folderStatus {
+	a.foldersRev.Get()
+	switch {
+	case a.foldersErr != nil:
+		return foldersError
+	case a.foldersLoading:
+		return foldersLoading
+	case len(a.items) == 0:
+		return foldersEmpty
+	}
+	return foldersGrid
+}
+
+func (a *app) folders() {
+	status := ui.NewMemoFunc(func() folderStatus { return a.folderStatusNow() }, nil)
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.DynamicOn(func() dynKey {
+			return dynKey{status: status.Get(), cells: a.cellSig.Get()}
+		}, func(k dynKey) {
+			switch k.status {
+			case foldersError:
+				a.gridMessage("Can't read this folder", a.foldersErr.Error(), false)
+			case foldersLoading:
+				a.gridMessage("Loading images…", "", true)
+			case foldersEmpty:
+				a.gridMessage("This folder is empty", "Choose another folder in the sidebar.", false)
+			default:
+				a.foldersGrid()
+			}
+		})
+	})
+	ui.Overlay(func() {
+		ui.Show(func() bool {
+			a.foldersRev.Get()
+			return !a.foldersLoading && a.foldersErr == nil && a.selected != "" && len(a.items) > 0
+		}, func() {
+			ui.Badge(func() string { return a.imagesTag() }).
+				Style(s.Position(s.Absolute), s.Bottom(0), s.Right(0),
+					s.Padding(3, 8), s.Radius(8, 0, 0, 0),
+					s.Background(s.Palette.Surface), s.TextColor(s.Palette.TextMuted)).
+				Tooltip("Images and their total size")
+		})
+	})
+}
+
+// foldersGrid shows the selected folder's items.
+func (a *app) foldersGrid() {
 	m := a.folderGrid()
 	a.folderPick.built = a.folderPick.built[:0]
-	ui.Column(c).Fill().Children(func() {
-		switch {
-		case a.foldersErr != nil:
-			a.gridMessage(c, "Can't read this folder", a.foldersErr.Error(), false)
-		case a.foldersLoading:
-			a.gridMessage(c, "Loading images…", "", true)
-		case len(a.items) == 0:
-			a.gridMessage(c, "This folder is empty", "Choose another folder in the sidebar.", false)
-		default:
-			a.grid.Key = func(i int) any {
-				if i >= 0 && i < len(a.items) {
-					return a.items[i].path
-				}
-				return i
-			}
-			a.grid.Selected = &a.chosen
-			a.grid.Selection = &a.folderPick.selection
-			a.grid.Label = func(i int) string {
-				if i >= 0 && i < len(a.items) {
-					return a.items[i].name
-				}
-				return ""
-			}
-			grid := ui.GridView(c, &a.grid, len(a.items), a.cellWidth, a.cellHeight, func(i int) {
-				a.itemCell(c, m, i)
-			}).Grow(1).Padding(12)
-			grid.HandleInput(func(ev ui.InputEvent) bool { return a.gridInput(c, m, &a.grid.Handle, ev) })
-			grid.DrawOver(func(p *ui.Painter, r ui.Rect) { a.paintGridDrag(p, r, &a.folderPick) })
-			if a.revealChosen >= 0 {
-				a.revealChosenIntoView(c)
-			}
-			if grid.Submitted() {
-				a.activateItem(c)
-			}
-		}
-	})
-	if !a.foldersLoading && a.foldersErr == nil && a.selected != "" {
-		// An overlay keeps the tag in the window's corner while the
-		// grid scrolls and resizes.
-		ui.Overlay(c, func() {
-			ui.Badge(c, a.imagesTag()).Absolute().Bottom(0).Right(0).
-				Padding(3, 8).Radius(8, 0, 0, 0).
-				Background(t.Surface).TextColor(t.TextMuted).Tooltip("Images and their total size")
-		})
+	items := func() []folderItem {
+		a.foldersRev.Get()
+		return a.items
 	}
+	grid := ui.GridView(items, folderItemKey, func(item folderItem, r ui.ListRow) {
+		a.itemCell(m, item)
+	}).CellSize(a.cellWidth, a.cellHeight).
+		Label("Images").
+		Style(s.Grow(1), s.Padding(12))
+	grid.OnPointer(func(ev ui.PointerEvent) {
+		a.gridPointer(m, -1, ev)
+	})
+	a.gridEl = grid
+	grid.DrawOver(func(p *ui.Painter, r ui.Rect) { a.paintGridDrag(p, r, &a.folderPick) })
+	// The item a photo brought to the view scrolls into sight once the
+	// grid laid its columns out: a scroll asked for as it is made lands
+	// nowhere, as neither the rows nor the columns are known yet.
+	ui.Effect(func() {
+		w := grid.Size().Get().Width
+		if w <= 0 || a.revealChosen < 0 {
+			return
+		}
+		i := a.revealChosen
+		a.revealChosen = -1
+		grid.ScrollTo(i, 0)
+	})
 }
+
+// folderItemKey is a folder item's identity in the grid.
+func folderItemKey(item folderItem) string { return item.path }
 
 // imagesTag says how many images the folder shows and how large they are.
 func (a *app) imagesTag() string {
+	a.foldersRev.Get()
 	var total int64
 	for _, p := range a.photos {
 		total += p.size
@@ -151,17 +224,16 @@ func (a *app) imagesTag() string {
 	return fmt.Sprintf("%s, %s", imageCount(len(a.photos)), byteSize(total))
 }
 
-func (a *app) gridMessage(c *ui.Context, title, detail string, loading bool) {
-	t := c.Theme()
-	ui.Column(c).Fill().Center().Gap(8).Children(func() {
+func (a *app) gridMessage(title, detail string, loading bool) {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
 		if loading {
-			ui.Spinner(c)
+			ui.Spinner()
 		} else {
-			ui.Icon(c, pictureIcon).Size(42, 42).TextColor(t.TextMuted)
+			ui.Icon(pictureIcon).Style(s.Width(42), s.Height(42), s.TextColor(s.Palette.TextMuted))
 		}
-		ui.Text(c, title).TextColor(t.TextMuted)
+		ui.Text(title).Style(s.TextColor(s.Palette.TextMuted))
 		if detail != "" {
-			ui.Text(c, detail).FontSize(12).TextColor(t.TextMuted)
+			ui.Text(detail).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		}
 	})
 }
@@ -169,34 +241,57 @@ func (a *app) gridMessage(c *ui.Context, title, detail string, loading bool) {
 // folderGrid is the folders view's grid as choosing items needs it.
 func (a *app) folderGrid() gridModel {
 	return gridModel{
-		pick:     &a.folderPick,
-		selected: &a.chosen,
-		count:    func() int { return len(a.items) },
+		pick:      &a.folderPick,
+		chosen:    func() int { return a.chosen },
+		setChosen: func(i int) { a.chosen = i },
+		count:     func() int { return len(a.items) },
 		key: func(i int) string {
 			if i >= 0 && i < len(a.items) {
 				return a.items[i].path
 			}
 			return ""
 		},
-		open: func(c *ui.Context, i int) {
-			a.chosen = i
-			a.activateItem(c)
+		indexOf: func(key string) int {
+			for i, item := range a.items {
+				if item.path == key {
+					return i
+				}
+			}
+			return -1
 		},
+		open: func(i int) {
+			a.chosen = i
+			a.activateItem()
+		},
+		grid: func() ui.Element { return a.gridEl.Element },
 	}
 }
 
-func (a *app) itemCell(c *ui.Context, m gridModel, i int) {
-	if i < 0 || i >= len(a.items) {
-		return
-	}
-	a.folderPick.built = append(a.folderPick.built, i)
-	item := a.items[i]
+func (a *app) itemCell(m gridModel, item folderItem) {
 	if item.dir {
-		a.folderCell(c, m, i, item.path, item.name)
+		a.folderCell(m, item.path, item.name)
 		return
 	}
 	if item.photo != nil {
-		a.photoCell(c, m, i, item.photo)
+		a.photoCell(m, item.photo)
+	}
+}
+
+// gridCellLook is the look of a grid cell apart from its size: the room
+// it leaves, the fill of the pointer over it, and the accent of the
+// chosen items, which a binding follows one key at a time.
+func (a *app) gridCellLook(m gridModel, path string) []s.Attr {
+	pad, gap, _, _ := a.cellMetrics()
+	return []s.Attr{
+		s.Padding(pad), s.Gap(gap),
+		s.Radius(themeRadius()), s.BorderWidth(2), s.BorderColor(s.Transparent),
+		s.Hover(s.Background(s.Palette.SurfacePressed)),
+		s.Dynamic(func() s.Attr {
+			if m.pick.selection.Has(path) {
+				return s.Of(s.Background(s.Palette.Accent.Alpha(0.2)), s.BorderColor(s.Palette.Accent))
+			}
+			return s.Attr{}
+		}),
 	}
 }
 
@@ -213,85 +308,73 @@ func (a *app) cellMetrics() (pad, gap, iconSize float32, showName bool) {
 	return
 }
 
-func (a *app) folderCell(c *ui.Context, m gridModel, i int, path, name string) {
-	t := c.Theme()
-	pad, gap, iconSize, showName := a.cellMetrics()
-	cell := ui.Column(c).Fill().Padding(pad).Gap(gap)
-	a.bindGridCell(c, m, cell, i)
+func (a *app) folderCell(m gridModel, path, name string) {
+	_, _, iconSize, showName := a.cellMetrics()
+	cell := ui.Column().Style(append([]s.Attr{s.Width(s.Fill), s.Height(s.Fill)}, a.gridCellLook(m, path)...)...)
+	a.bindGridCell(m, cell, path)
 	cell.Children(func() {
-		ui.Column(c).Grow(1).Center().Children(func() {
-			ui.Icon(c, folderIcon).Size(iconSize, iconSize).TextColor(t.Accent)
+		ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Icon(folderIcon).Style(s.Width(iconSize), s.Height(iconSize), s.TextColor(s.Palette.Accent))
 		})
 		if showName {
-			ui.Text(c, name).FontSize(12).SingleLine().TextAlign(ui.Center).FillWidth().Tooltip(name)
+			ui.Text(name).Style(s.FontSize(12), s.SingleLine(true), s.TextAlign(s.Center), s.Width(s.Fill)).Tooltip(name)
 		}
 	})
-	cell.ContextMenu(func(m *ui.Menu) {
-		a.indexGridMenuItem(m, path, true)
-		a.removeGridMenuItem(c, m, path, true)
+	cell.ContextMenu(func(menu *ui.Menu) {
+		a.indexGridMenuItem(menu, path, true)
+		a.removeGridMenuItem(menu, path, true)
 	})
 }
 
-func (a *app) photoCell(c *ui.Context, m gridModel, i int, p *photo) {
+func (a *app) photoCell(m gridModel, p *photo) {
 	if p == nil {
 		return
 	}
-	t := c.Theme()
 	gen := a.foldersGen
-	pad, gap, iconSize, showName := a.cellMetrics()
+	_, _, iconSize, showName := a.cellMetrics()
 	showMeta := a.cellHeight >= 64 && a.cellWidth >= 60
-	cell := ui.Column(c).Fill().Padding(pad).Gap(gap)
-	a.bindGridCell(c, m, cell, i)
+	cell := ui.Column().Style(append([]s.Attr{s.Width(s.Fill), s.Height(s.Fill)}, a.gridCellLook(m, p.path)...)...)
+	a.bindGridCell(m, cell, p.path)
 	cell.Children(func() {
-		if p.img != nil {
-			ui.Image(c, p.img).Grow(1).Fit(ui.Contain).MinHeight(0)
-		} else {
+		ui.Show(func() bool { return p.img.Get() != nil }, func() {
+			ui.Image(p.img).Fit(ui.Contain).Style(s.Grow(1), s.MinHeight(0))
+		}, func() {
 			// A guarded job: only the cells the grid builds, which are
 			// those in view, ask for their thumbnail, and only once.
 			a.requestThumb(func() bool { return gen == a.foldersGen }, p)
-			ui.Column(c).Grow(1).Center().Children(func() {
-				if p.state == thumbFailed && showName {
-					ui.Text(c, "Can't open").FontSize(11).TextColor(t.TextMuted)
-				} else {
-					ui.Icon(c, pictureIcon).Size(iconSize, iconSize).TextColor(t.TextMuted)
-				}
+			ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Show(func() bool { return p.failed.Get() && showName }, func() {
+					ui.Text("Can't open").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				}, func() {
+					ui.Icon(pictureIcon).Style(s.Width(iconSize), s.Height(iconSize), s.TextColor(s.Palette.TextMuted))
+				})
 			})
-		}
+		})
 		if showMeta {
-			ui.Column(c).Gap(1).FillWidth().Children(func() {
-				ui.Text(c, photoDimensions(p)).FontSize(10).TextColor(t.TextMuted).SingleLine().TextAlign(ui.Center)
-				ui.Text(c, byteSize(p.size)).FontSize(10).TextColor(t.TextMuted).SingleLine().TextAlign(ui.Center)
+			ui.Column().Style(s.Gap(1), s.Width(s.Fill)).Children(func() {
+				ui.Text(photoDimensions(p)).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.TextAlign(s.Center))
+				ui.Text(byteSize(p.size)).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.TextAlign(s.Center))
 			})
 		}
 		if showName {
-			ui.Text(c, p.name).FontSize(12).SingleLine().TextAlign(ui.Center).FillWidth().Tooltip(p.name)
+			ui.Text(p.name).Style(s.FontSize(12), s.SingleLine(true), s.TextAlign(s.Center), s.Width(s.Fill)).Tooltip(p.name)
 		}
 	})
-	cell.ContextMenu(func(m *ui.Menu) {
-		a.openPhotoMenuItem(c, m, p.path)
-		a.searchPhotoMenuItem(c, m, p.path)
-		a.indexGridMenuItem(m, p.path, false)
-		a.removeGridMenuItem(c, m, p.path, false)
+	cell.ContextMenu(func(menu *ui.Menu) {
+		menu.Item("Open").OnClick(func() { a.openPhoto(p.path) })
+		a.searchPhotoMenuItem(menu, p.path)
+		a.indexGridMenuItem(menu, p.path, false)
+		a.removeGridMenuItem(menu, p.path, false)
 	})
 }
 
-// openPhotoMenuItem adds the item that opens path, or the images chosen
-// with it, in the single image view.
-func (a *app) openPhotoMenuItem(c *ui.Context, m *ui.Menu, path string) {
-	if m.Item("Open").Chosen() {
-		a.openPhoto(c, path)
-	}
-}
-
-// bindGridCell gives the cell of item i its stable handle, which a drag
-// uses as its place in the window, and the input that chooses items.
-func (a *app) bindGridCell(c *ui.Context, m gridModel, cell ui.Element, i int) {
-	if i < 0 || i >= len(m.pick.handles) {
-		return
-	}
-	cell.Bind(&m.pick.handles[i])
-	cell.HandleInput(func(ev ui.InputEvent) bool {
-		return a.gridCellInput(c, m, i, &m.pick.handles[i], ev)
+// bindGridCell gives the cell of the item at path the input that chooses
+// items, and the place a drag tests.
+func (a *app) bindGridCell(m gridModel, cell ui.Element, path string) {
+	m.pick.handles[path] = cell
+	m.pick.built = append(m.pick.built, path)
+	cell.OnPointer(func(ev ui.PointerEvent) {
+		a.gridPointer(m, m.indexOf(path), ev)
 	})
 }
 
@@ -312,19 +395,17 @@ func imageCount(n int) string {
 
 // activateItem opens the chosen folders item: a folder shows its
 // contents, an image shows alone in the single image view.
-func (a *app) activateItem(c *ui.Context) {
+func (a *app) activateItem() {
 	if a.chosen < 0 || a.chosen >= len(a.items) {
 		return
 	}
 	item := a.items[a.chosen]
 	if item.dir {
 		a.selectDir(item.path)
-		c.Invalidate()
 		return
 	}
 	if item.photo != nil {
 		a.showPhoto(item.photo)
-		c.Invalidate()
 	}
 }
 
@@ -343,7 +424,7 @@ func (a *app) showFolders() {
 			shown = p.path
 		}
 	}
-	a.mode = viewFolders
+	a.setMode(viewFolders)
 	a.clearSingle()
 	if shown != "" {
 		a.revealPhoto(shown)
@@ -361,7 +442,7 @@ func (a *app) revealPhoto(path string) {
 	}
 	if dir == a.selected {
 		if a.choosePhotoPath(path) {
-			a.revealChosen, a.revealLaid = a.chosen, false
+			a.revealChosen = a.chosen
 		}
 		return
 	}
@@ -383,20 +464,6 @@ func (a *app) choosePhotoPath(path string) bool {
 		}
 	}
 	return false
-}
-
-// revealChosenIntoView scrolls the folders view's grid to the item a photo
-// brought there: on the frame after the folder loaded, once the grid had
-// its own width to lay the items out at rather than the window's.
-func (a *app) revealChosenIntoView(c *ui.Context) {
-	if !a.revealLaid {
-		a.revealLaid = true
-		c.Invalidate()
-		return
-	}
-	a.grid.ScrollIntoView(a.revealChosen)
-	a.revealChosen, a.revealLaid = -1, false
-	c.Invalidate() // the grid scrolls as it lays out next
 }
 
 // underRoot reports whether dir is root or inside it.

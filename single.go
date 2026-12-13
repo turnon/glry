@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/turnon/glry/files"
 )
@@ -22,10 +23,39 @@ const (
 
 // singleView shows one photo, of the folder or the search results,
 // as large as the window allows.
-func (a *app) singleView(c *ui.Context) {
-	t := c.Theme()
+func (a *app) singleView() {
+	// The footer counts the photo among its own directory's images, which
+	// another directory's scan fills in.
+	ui.Watch(func() int { return a.singleRev.Get() }, func(n, _ int) {
+		if p := a.singlePhoto(); p != nil {
+			a.loadSingleDir(filepath.Dir(p.path))
+		}
+	})
+	ui.DynamicOn(a.singleRev.Get, func(int) {
+		a.singleContent()
+	})
+	ui.Shortcut(0, ui.KeyLeft, func() {
+		if a.mode == viewSingle && a.singlePhoto() != nil {
+			a.stepSingle(-1)
+		}
+	})
+	ui.Shortcut(0, ui.KeyRight, func() {
+		if a.mode == viewSingle && a.singlePhoto() != nil {
+			a.stepSingle(1)
+		}
+	})
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if a.mode == viewSingle && a.tag >= 0 && a.tag < len(a.history) {
+			a.closeTag(a.tag)
+		}
+	})
+}
+
+// singleContent lays the view out: the tags, the photo, and its footer.
+func (a *app) singleContent() {
 	p := a.singlePhoto()
-	ui.Column(c).Fill().Background(t.Background).Children(func() {
+	info := a.singleInfoText()
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).Children(func() {
 		if len(a.history) > 0 {
 			// The tags fill the header's height and touch, as the tabs
 			// of a tab bar do, over the face the tags not showing have,
@@ -35,47 +65,37 @@ func (a *app) singleView(c *ui.Context) {
 			// the photo below. Too many tags for the window scroll
 			// sideways rather than wrap, so that the header keeps the
 			// height of one row of them.
-			ui.Row(c).AlignItems(ui.Stretch).Background(t.Surface).Children(func() {
-				ui.Box(c).Absolute().Bottom(0).Left(0).Right(0).Height(1).
-					Background(t.Border).IgnoreInput(true).ZIndex(-1)
-				a.historyTags(c)
+			ui.Row().Style(s.Align(s.Stretch), s.Background(s.Palette.Surface)).Children(func() {
+				ui.Box().Style(s.Position(s.Absolute), s.Bottom(0), s.Left(0), s.Right(0), s.Height(1),
+					s.Background(s.Palette.Border), s.ZIndex(-1)).IgnoreInput(true)
+				a.historyTags()
 			})
 		}
 		switch {
 		case p == nil && len(a.history) == 0:
-			a.gridMessage(c, "No image opened", "Double-click an image in the folders view, or choose Open from its menu.", false)
+			a.gridMessage("No image opened", "Double-click an image in the folders view, or choose Open from its menu.", false)
 		case p == nil:
-			a.gridMessage(c, "No images in this folder", "Choose a folder with images in the file tree.", false)
+			a.gridMessage("No images in this folder", "Choose a folder with images in the file tree.", false)
 		case a.singleErr != nil:
-			ui.Column(c).Fill().Center().Gap(8).Children(func() {
-				ui.Icon(c, pictureIcon).Size(42, 42).TextColor(t.TextMuted)
-				ui.Text(c, "Can't open this image").TextColor(t.TextMuted)
-				ui.Text(c, a.singleErr.Error()).FontSize(12).TextColor(t.TextMuted)
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+				ui.Icon(pictureIcon).Style(s.Width(42), s.Height(42), s.TextColor(s.Palette.TextMuted))
+				ui.Text("Can't open this image").Style(s.TextColor(s.Palette.TextMuted))
+				ui.Text(a.singleErr.Error()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		default:
-			src := a.singleSource()
 			// Grow takes the room the header leaves, so that the photo's
 			// box ends inside the window rather than past it, where its
 			// scroll bars would not show. The padding leaves a margin of the
 			// viewer's background around it, which the tag showing runs
 			// into below the header.
-			ui.Column(c).Grow(1).MinHeight(0).Center().Padding(2).Children(func() {
-				a.singlePhotoBox(c, src)
+			ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Align(s.Center), s.Justify(s.Center), s.Padding(2)).Children(func() {
+				a.singlePhotoBox()
 			})
 		}
-		if p != nil {
-			if info := a.singleInfo(); info != "" {
-				a.singleFooter(c, info)
-			}
+		if p != nil && info != "" {
+			a.singleFooter(info)
 		}
 	})
-	if p != nil {
-		c.OnWindowShortcut(0, ui.KeyLeft, func() { a.stepSingle(-1) })
-		c.OnWindowShortcut(0, ui.KeyRight, func() { a.stepSingle(1) })
-	}
-	if a.tag >= 0 && a.tag < len(a.history) {
-		c.OnWindowShortcut(0, ui.KeyEscape, func() { a.closeTag(a.tag) })
-	}
 }
 
 // singleSource is the image the single image view shows: the decoded
@@ -88,15 +108,15 @@ func (a *app) singleSource() ui.ImageSource {
 	if a.singleImg != nil {
 		return a.singleImg
 	}
-	return p.img
+	return p.img.Peek()
 }
 
-// singleInfo names the photo the single image view shows: where it is in
-// its directory, its dimensions, its file size, and its name, as
+// singleInfoText names the photo the single image view shows: where it is
+// in its directory, its dimensions, its file size, and its name, as
 // "3/12  1920x1080  2.1 MB  beach.jpg". The selected folder's images
 // already loaded tell the place; another directory is scanned once, and
 // the footer shows once it arrives.
-func (a *app) singleInfo() string {
+func (a *app) singleInfoText() string {
 	p := a.singlePhoto()
 	if p == nil {
 		return ""
@@ -104,7 +124,6 @@ func (a *app) singleInfo() string {
 	dir := filepath.Dir(p.path)
 	photos := a.photos
 	if dir != a.selected {
-		a.loadSingleDir(dir)
 		photos = a.singleDirPhotos
 	}
 	i := photoIndex(photos, p.path)
@@ -124,13 +143,12 @@ func (a *app) singleInfo() string {
 
 // singleFooter shows the photo's path, dimensions, size and place along the
 // view's bottom, in the layout rather than over the photo.
-func (a *app) singleFooter(c *ui.Context, info string) {
-	t := c.Theme()
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(3, 8).
-		Background(t.Surface).BorderWidth(1, 0, 0, 0).BorderColor(t.Border).
+func (a *app) singleFooter(info string) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(3, 8),
+		s.Background(s.Palette.Surface), s.BorderWidth(1, 0, 0, 0), s.BorderColor(s.Palette.Border)).
 		Children(func() {
-			ui.Text(c, info).FontSize(12).TextColor(t.TextMuted).SingleLine().
-				Shrink(1).MinWidth(0)
+			ui.Text(info).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				s.Shrink(1), s.MinWidth(0))
 		})
 }
 
@@ -157,6 +175,7 @@ func (a *app) loadSingleDir(dir string) {
 				return // another directory's images were asked meanwhile
 			}
 			a.singleDirPhotos = photos
+			a.touchSingle()
 		})
 	})
 }
@@ -167,15 +186,67 @@ func (a *app) loadSingleDir(dir string) {
 // a double click fits it.
 type tagView struct {
 	zoom   float32
-	scroll ui.ScrollState
+	scroll *tagScroll
+}
+
+func newTagView() tagView {
+	return tagView{zoom: minSingleZoom, scroll: newTagScroll()}
+}
+
+// tagScroll is how the photo of a tag is scrolled: the place the app reads
+// as it zooms, and the state of the container the user scrolls.
+type tagScroll struct {
+	state *ui.ScrollState
+	x, y  float32
+}
+
+func newTagScroll() *tagScroll {
+	return &tagScroll{state: ui.NewScrollState()}
+}
+
+// X and Y return how far the photo is scrolled from its start.
+func (t *tagScroll) X() float32 { return t.x }
+func (t *tagScroll) Y() float32 { return t.y }
+
+// MaxX and MaxY return as far as the photo can scroll.
+func (t *tagScroll) MaxX() float32 { return t.state.MaxX() }
+func (t *tagScroll) MaxY() float32 { return t.state.MaxY() }
+
+// ScrollTo scrolls the photo to x, y.
+func (t *tagScroll) ScrollTo(x, y float32) {
+	t.x, t.y = x, y
+	t.state.ScrollTo(x, y)
+}
+
+// track binds the state to the container showing the photo, and puts the
+// container back where the tag left the photo as it is laid out: a new
+// container starts at its start, and the photo sizes itself as its room
+// is known.
+func (t *tagScroll) track(el ui.Element, room func() (float32, float32)) {
+	el.TrackScroll(t.state)
+	ui.Effect(func() {
+		if w, h := room(); w > 0 && h > 0 {
+			t.state.ScrollTo(t.x, t.y)
+		}
+	})
+	// The content laid out anew, as a zoomed photo whose room just got its
+	// size, takes the place the tag is at again: the first scroll, asked
+	// for before the content had a size, landed nowhere.
+	ui.Watch(func() [2]float32 {
+		return [2]float32{t.state.MaxX(), t.state.MaxY()}
+	}, func(cur, prev [2]float32) {
+		if t.x != 0 || t.y != 0 {
+			t.state.ScrollTo(t.x, t.y)
+		}
+	})
 }
 
 // fitTagView fits the tag's photo to its room again: no zoom, and
 // nothing out of sight to scroll to.
-func fitTagView(v *tagView) {
+func (a *app) fitTagView(v *tagView) {
 	v.zoom = minSingleZoom
-	v.scroll.X, v.scroll.Y = 0, 0
-	v.scroll.MaxX, v.scroll.MaxY = 0, 0
+	v.scroll.ScrollTo(0, 0)
+	a.zoomSig.Set(minSingleZoom)
 }
 
 // currentTagView is how the view shows the current tag's photo, or nil
@@ -191,106 +262,168 @@ func (a *app) currentTagView() *tagView {
 // takes the wheel, the fingers and the pointer that zoom and move it.
 // Zoomed past the room, the photo scrolls in a container whose scroll
 // bars show how much of it is out of sight.
-func (a *app) singlePhotoBox(c *ui.Context, src ui.ImageSource) {
-	room := a.singleRef.Bounds(c)
+func (a *app) singlePhotoBox() {
 	view := a.currentTagView()
-	box := ui.Box(c).Fill().MinHeight(0).Center().Bind(&a.singleRef).
-		Cursor(ui.CursorGrab).
-		HandleInput(func(ev ui.InputEvent) bool { return a.singleInput(c, ev) })
-	if a.singleDragging {
-		box.Cursor(ui.CursorGrabbing)
+	box := ui.Box().Style(
+		s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0), s.Align(s.Center), s.Justify(s.Center),
+		s.Cursor(func() s.CursorShape {
+			if a.draggingSig.Get() {
+				return s.CursorGrabbing
+			}
+			return s.CursorGrab
+		}),
+	).Ref(&a.singleRef)
+	// The room the photo has: the photo sizes itself again as the window
+	// resizes, which the room's size tells.
+	room := box.Size()
+	ui.Watch(room.Get, func(cur, prev ui.Size) {
+		a.roomSig.Update(func(n int) int { return n + 1 })
+	})
+	roomOf := func() (float32, float32) {
+		a.roomSig.Get()
+		b := box.Bounds()
+		return b.W, b.H
 	}
+	box.OnScroll(func(ev ui.ScrollEvent) bool { return a.singleScroll(view, ev) })
+	box.OnPointer(func(ev ui.PointerEvent) { a.singlePointer(view, ev) })
+	box.OnPinch(func(pn ui.Pinch) { a.zoomSingleAt(view, pn.X, pn.Y, pn.Scale) })
 	if p := a.singlePhoto(); p != nil {
 		path := p.path
-		box.ContextMenu(func(m *ui.Menu) { a.searchPhotoMenuItem(c, m, path) })
+		box.ContextMenu(func(m *ui.Menu) { a.searchPhotoMenuItem(m, path) })
 	}
 	box.Children(func() {
-		switch {
-		case src == nil:
-			ui.Spinner(c)
-		case view == nil || view.zoom <= minSingleZoom || room.W <= 0 || room.H <= 0:
-			// Fitting the room, as a photo opens: the first frame of the
-			// window has no room to read yet.
-			ui.Image(c, src).Fill().Fit(ui.Contain).MinHeight(0)
-		default:
-			a.zoomedPhoto(c, src, view.zoom, &view.scroll, room.W, room.H)
-		}
+		ui.DynamicOn(func() int {
+			if a.zoomSig.Get() <= minSingleZoom {
+				return 0
+			}
+			return 1
+		}, func(zoomed int) {
+			src := a.singleSource()
+			switch {
+			case src == nil:
+				ui.Spinner()
+			case zoomed == 0:
+				// Fitting the room, as a photo opens: the first frame of
+				// the window has no room to read yet.
+				ui.Image(func() ui.ImageSource { return src }).
+					Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0))
+			default:
+				a.zoomedPhoto(src, view, roomOf)
+			}
+		})
 	})
 }
 
-// zoomedPhoto shows the photo larger than the room w by h, in a scroll
-// container tracked by s, whose content is the photo and the room where
-// it is smaller.
-func (a *app) zoomedPhoto(c *ui.Context, src ui.ImageSource, zoom float32, s *ui.ScrollState, w, h float32) {
-	iw, ih := singleImageSize(src, zoom, w, h)
-	ui.ScrollBoth(c).Fill().TrackScroll(s).KeepScrollbars(true).
-		Children(func() {
-			ui.Column(c).Shrink(0).Size(max(iw, w), max(ih, h)).Center().
-				Children(func() {
-					ui.Image(c, src).Size(iw, ih).Fit(ui.Contain)
-				})
+// zoomedPhoto shows the photo larger than its room, in a scroll container
+// tracked by the tag's state, whose content is the photo and the room
+// where it is smaller.
+func (a *app) zoomedPhoto(src ui.ImageSource, view *tagView, room func() (float32, float32)) {
+	box := ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.ScrollBoth)).
+		KeepScrollbars(true)
+	view.scroll.track(box, room)
+	box.OnScroll(func(ev ui.ScrollEvent) bool {
+		// A touchpad's scroll pans the photo, as the scroll container it
+		// would scroll does.
+		if !ev.Precise {
+			return false
+		}
+		dx, dy := ev.Distance()
+		a.panSingle(view, -dx, -dy)
+		return true
+	})
+	box.Children(func() {
+		ui.Column().Style(
+			s.Shrink(0),
+			s.Width(func() float32 {
+				w, h := room()
+				cw, _, _, _ := singleContentSize(src, a.zoomSig.Get(), w, h)
+				return cw
+			}),
+			s.Height(func() float32 {
+				w, h := room()
+				_, ch, _, _ := singleContentSize(src, a.zoomSig.Get(), w, h)
+				return ch
+			}),
+			s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			ui.Image(func() ui.ImageSource { return src }).Fit(ui.Contain).Style(
+				s.Width(func() float32 {
+					w, h := room()
+					_, _, iw, _ := singleContentSize(src, a.zoomSig.Get(), w, h)
+					return iw
+				}),
+				s.Height(func() float32 {
+					w, h := room()
+					_, _, _, ih := singleContentSize(src, a.zoomSig.Get(), w, h)
+					return ih
+				}),
+			)
 		})
+	})
 }
 
-// singleInput zooms the photo with the wheel and a pinch, and moves it
-// with a drag of the pointer, so that a zoomed photo watches any part of
-// itself. A touchpad's scroll scrolls the container around it, and the
-// bars of that container drag it.
-func (a *app) singleInput(c *ui.Context, ev ui.InputEvent) bool {
-	view := a.currentTagView()
+// singleScroll zooms the photo with the wheel and a pinch. A touchpad's
+// precise scroll goes on to the container, which scrolls the zoomed photo.
+func (a *app) singleScroll(view *tagView, ev ui.ScrollEvent) bool {
 	if view == nil {
 		return false
 	}
-	b := a.singleRef.Bounds(c)
-	w, h := b.W, b.H
+	switch {
+	case ev.Precise: // the scroll container around the photo scrolls
+		return false
+	case ev.DY < 0: // a notch zooms in, the pointer's way
+		a.zoomSingleAt(view, ev.X, ev.Y, singleZoomStep)
+	case ev.DY > 0:
+		a.zoomSingleAt(view, ev.X, ev.Y, 1/singleZoomStep)
+	default:
+		return false
+	}
+	return true
+}
+
+// singlePointer moves the photo with a drag of the pointer, so that a
+// zoomed photo watches any part of itself, and fits it again on a double
+// click.
+func (a *app) singlePointer(view *tagView, ev ui.PointerEvent) {
+	if view == nil {
+		return
+	}
 	switch ev.Kind {
-	case ui.InputZoom:
-		a.zoomSingleAt(view, ev.X, ev.Y, ev.Scale, w, h)
-		return true
-	case ui.InputScroll:
-		switch {
-		case ev.Precise: // the scroll container around the photo scrolls
-			return false
-		case ev.DY < 0: // a notch zooms in, the pointer's way
-			a.zoomSingleAt(view, ev.X, ev.Y, singleZoomStep, w, h)
-		case ev.DY > 0:
-			a.zoomSingleAt(view, ev.X, ev.Y, 1/singleZoomStep, w, h)
-		default:
-			return false
-		}
-		return true
-	case ui.InputPointerDown:
+	case ui.PointerPress:
 		if ev.Button != 0 {
-			return false
+			return
 		}
 		if ev.Clicks >= 2 {
-			fitTagView(view) // a double click fits the photo again
+			a.fitTagView(view) // a double click fits the photo again
 		}
 		a.singleDragging = true
+		a.draggingSig.Set(true)
 		a.singleFrom = ui.Point{X: ev.X, Y: ev.Y}
-		return true
-	case ui.InputPointerMove:
+	case ui.PointerMove:
 		if !a.singleDragging || ev.Button != 0 {
-			return false
+			return
 		}
-		a.panSingle(view, ev.X-a.singleFrom.X, ev.Y-a.singleFrom.Y, w, h)
+		a.panSingle(view, ev.X-a.singleFrom.X, ev.Y-a.singleFrom.Y)
 		a.singleFrom = ui.Point{X: ev.X, Y: ev.Y}
-		return true
-	case ui.InputPointerUp:
+	case ui.PointerRelease, ui.PointerCancel:
 		if !a.singleDragging {
-			return false
+			return
 		}
 		a.singleDragging = false
-		return true
+		a.draggingSig.Set(false)
 	}
-	return false
 }
 
 // zoomSingleAt zooms the tag's photo by factor about the point x, y of
-// its room, w by h, keeping what shows there in place as the photo
-// scrolls in its content.
-func (a *app) zoomSingleAt(v *tagView, x, y, factor, w, h float32) {
-	if factor <= 0 || w <= 0 || h <= 0 {
+// its room, keeping what shows there in place as the photo scrolls in its
+// content.
+func (a *app) zoomSingleAt(v *tagView, x, y, factor float32) {
+	if v == nil || factor <= 0 {
+		return
+	}
+	room := a.singleRef.Bounds()
+	w, h := room.W, room.H
+	if w <= 0 || h <= 0 {
 		return
 	}
 	zoom := min(max(v.zoom*factor, minSingleZoom), maxSingleZoom)
@@ -302,15 +435,15 @@ func (a *app) zoomSingleAt(v *tagView, x, y, factor, w, h float32) {
 	// The point shows at x + scrollX of the content, and ox from the
 	// start of the photo, which is centered where it is smaller.
 	ox, oy := (cw-iw)/2, (ch-ih)/2
-	cx, cy := x+v.scroll.X, y+v.scroll.Y
+	cx, cy := x+v.scroll.X(), y+v.scroll.Y()
 	f := zoom / v.zoom
 	v.zoom = zoom
 	if zoom <= minSingleZoom {
-		fitTagView(v)
+		a.fitTagView(v)
 		return
 	}
 	cw, ch, iw, ih = singleContentSize(src, zoom, w, h)
-	scrollTag(v,
+	a.scrollTag(v,
 		(cw-iw)/2+(cx-ox)*f-x,
 		(ch-ih)/2+(cy-oy)*f-y,
 		cw, ch, w, h,
@@ -319,20 +452,24 @@ func (a *app) zoomSingleAt(v *tagView, x, y, factor, w, h float32) {
 
 // panSingle moves the tag's photo by dx, dy DIPs, as far as its zoom has
 // room.
-func (a *app) panSingle(v *tagView, dx, dy, w, h float32) {
+func (a *app) panSingle(v *tagView, dx, dy float32) {
 	if v.zoom <= minSingleZoom {
-		fitTagView(v)
+		a.fitTagView(v)
 		return
 	}
-	cw, ch, _, _ := singleContentSize(a.singleSource(), v.zoom, w, h)
-	scrollTag(v, v.scroll.X-dx, v.scroll.Y-dy, cw, ch, w, h)
+	room := a.singleRef.Bounds()
+	cw, ch, _, _ := singleContentSize(a.singleSource(), v.zoom, room.W, room.H)
+	a.scrollTag(v, v.scroll.X()-dx, v.scroll.Y()-dy, cw, ch, room.W, room.H)
 }
 
 // scrollTag scrolls the tag's photo to x, y, as far as the content
 // around it, cw by ch, reaches past the room w by h.
-func scrollTag(v *tagView, x, y, cw, ch, w, h float32) {
-	v.scroll.X = min(max(x, 0), max(cw-w, 0))
-	v.scroll.Y = min(max(y, 0), max(ch-h, 0))
+func (a *app) scrollTag(v *tagView, x, y, cw, ch, w, h float32) {
+	v.scroll.ScrollTo(
+		min(max(x, 0), max(cw-w, 0)),
+		min(max(y, 0), max(ch-h, 0)),
+	)
+	a.zoomSig.Set(v.zoom)
 }
 
 // singleContentSize is the size of the photo showing at src, zoomed, and
@@ -366,9 +503,10 @@ func singleFitSize(src ui.ImageSource, w, h float32) (float32, float32) {
 // they were.
 func (a *app) resetSingleZoom() {
 	if v := a.currentTagView(); v != nil {
-		fitTagView(v)
+		a.fitTagView(v)
 	}
 	a.singleDragging = false
+	a.draggingSig.Set(false)
 }
 
 // tagWidth is how wide a tag of the single image view's header is,
@@ -383,99 +521,100 @@ const tagWidth = 150
 // background, as a tab of a tab bar does, so that it looks one with the
 // photo below, and the accent marks it with a line along its top. A line
 // along a tag's sides sets it apart from the header and the tags beside
-// it. The header has no line along its top, as the search view's header
-// has none. Tags past the window's width scroll sideways, so that opening
-// more of them never grows the header: a bar along the header's bottom
-// shows how much of them is out of sight, and drags them.
-func (a *app) historyTags(c *ui.Context) {
-	t := c.Theme()
+// it. Tags past the window's width scroll sideways, so that opening more
+// of them never grows the header: a bar along the header's bottom shows
+// how much of them is out of sight, and drags them.
+func (a *app) historyTags() {
 	// face styles a part of a tag: every part leaves room for the line, so
 	// that nothing moves as the choice does, the tag showing filling it
 	// with the accent, the others leaving it clear so that the header shows
 	// through with no border. A tag the pointer is over lights whole, both
 	// its parts at once, the clear line taking its face.
-	face := func(e ui.Element, on, hover bool) ui.Element {
-		line := ui.Color{}
-		if on {
-			line = t.Accent
-		}
-		e = e.BorderWidth(2, 0, 0, 0).BorderColor(line).AccessSelected(on)
-		switch {
-		case on:
-			e = e.Background(t.Background)
-		case hover:
-			e = e.Background(t.SurfaceHover)
-		}
-		return e
+	face := func(e ui.Element, j int, hover s.Attr) ui.Element {
+		return e.Style(
+			s.BorderWidth(2, 0, 0, 0),
+			s.BorderColor(func() s.Color {
+				if a.tagSig.Get() == j {
+					return s.Palette.Accent
+				}
+				return s.Transparent
+			}),
+			s.Dynamic(func() s.Attr {
+				if a.tagSig.Get() == j {
+					return s.Background(s.Palette.Background)
+				}
+				return s.Attr{}
+			}),
+			s.Hover(hover),
+		).AccessSelected(func() bool { return a.tagSig.Get() == j })
 	}
-	// The tag showing comes into view as it changes, as one opened past
-	// the right edge does, but scrolling the tags leaves it where it is.
-	a.revealTag(c)
 	// The bar is thin and sticks to the header's bottom, under the tags
 	// rather than over their names: the thumb takes the whole height of
 	// its track, so that the track holds it at the bottom instead of
 	// floating it in the middle of a wider one.
-	ui.ScrollHorizontal(c).Grow(1).MinWidth(0).Bind(&a.tagsRef).
-		TrackScroll(&a.tagScroll).ScrollbarAxes(true, false).
-		KeepScrollbars(true).
-		ScrollbarStyle(ui.ScrollbarStyle{TrackWidth: 4, ThumbWidth: 4, MinLength: 24}).
-		Children(func() {
-			ui.Row(c).AlignItems(ui.Stretch).Children(func() {
-				for j, path := range a.history {
-					j, name := j, filepath.Base(path)
-					on := j == a.tag
-					c.Key(j)
-					// The line between two tags is the left border of the one
-					// after, so that it stays one line thick, and the last tag
-					// ends the row with a line on its right. The row of tags
-					// opens with none.
-					right := float32(0)
-					if j == len(a.history)-1 {
-						right = 1
-					}
-					left := float32(0)
-					if j > 0 {
-						left = 1
-					}
-					row := ui.Row(c).AlignItems(ui.Stretch).Gap(0).Width(tagWidth).Shrink(0).
-						BorderWidth(0, right, 0, left).BorderColor(t.Border)
-					hover := !on && row.Hovered()
-					menu := func(m *ui.Menu) { a.tagMenuItem(m, j) }
-					row.ContextMenu(menu)
-					row.Children(func() {
-						face(ui.Button(c, name).FontSize(12).Grow(1).MinWidth(0).
-							Padding(6, 10).Radius(0).Tooltip(name), on, hover).
-							ContextMenu(menu).OnClick(func() { a.selectTag(j) })
-						// The close icon has no tooltip: under the pointer it turns red,
-						// which says what it does without a hint over the header.
-						close := face(ui.Button(c, "").Label("Close "+name).
-							Padding(6, 8).Radius(0).Shrink(0), on, hover).
-							ContextMenu(menu).OnClick(func() { a.closeTag(j) })
-						if close.Hovered() {
-							close.TextColor(t.Danger)
-						}
-						close.Children(func() {
-							ui.Icon(c, closeIcon).Size(10, 10)
-						})
-					})
+	tags := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Overflow(s.ScrollX)).
+		Ref(&a.tagsRef).TrackScroll(a.tagScroll).
+		ScrollbarAxes(true, false).KeepScrollbars(true).
+		ScrollbarStyle(ui.ScrollbarStyle{TrackWidth: 4, ThumbWidth: 4, MinLength: 24})
+	// The tag showing comes into view as it changes, as one opened past
+	// the right edge does, but scrolling the tags leaves it where it is.
+	// The room the tags show in is the frame before's, so the scroll waits
+	// for a frame that laid the header out.
+	ui.Effect(func() {
+		tag := a.tagSig.Get()
+		if w := tags.Size().Get().Width; w > 0 {
+			a.revealTag(tag, w)
+		}
+	})
+	tags.Children(func() {
+		ui.Row().Style(s.Align(s.Stretch)).Children(func() {
+			for j, path := range a.history {
+				j, name := j, filepath.Base(path)
+				// The line between two tags is the left border of the one
+				// after, so that it stays one line thick, and the last tag
+				// ends the row with a line on its right. The row of tags
+				// opens with none.
+				right := float32(0)
+				if j == len(a.history)-1 {
+					right = 1
 				}
-			})
+				left := float32(0)
+				if j > 0 {
+					left = 1
+				}
+				row := ui.Row().Key(j).Style(
+					s.Align(s.Stretch), s.Gap(0), s.Width(tagWidth), s.Shrink(0),
+					s.BorderWidth(0, right, 0, left), s.BorderColor(s.Palette.Border),
+				)
+				menu := func(m *ui.Menu) { a.tagMenuItem(m, j) }
+				row.ContextMenu(menu)
+				row.Children(func() {
+					face(ui.Button(name).
+						Style(s.FontSize(12), s.Grow(1), s.MinWidth(0), s.Padding(6, 10), s.Radius(0)).
+						Tooltip(name), j, s.Background(s.Palette.SurfaceHover)).
+						ContextMenu(menu).OnClick(func() { a.selectTag(j) })
+					// The close icon has no tooltip: under the pointer it turns red,
+					// which says what it does without a hint over the header.
+					closeBtn := face(ui.Button("").Label("Close "+name).
+						Style(s.Padding(6, 8), s.Radius(0), s.Shrink(0)),
+						j, s.Of(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Danger))).
+						ContextMenu(menu).OnClick(func() { a.closeTag(j) })
+					closeBtn.Children(func() {
+						ui.Icon(closeIcon).Style(s.Width(10), s.Height(10))
+					})
+				})
+			}
 		})
+	})
 }
 
 // tagMenuItem adds the items of a tag's context menu, which close the
 // tag, the others beside it, or the ones to its right. The last two are
 // disabled when they would leave nothing to close.
 func (a *app) tagMenuItem(m *ui.Menu, j int) {
-	if m.Item("Close").Chosen() {
-		a.closeTag(j)
-	}
-	if m.Item("Close others").Disabled(len(a.history) <= 1).Chosen() {
-		a.closeOtherTags(j)
-	}
-	if m.Item("Close to the Right").Disabled(j >= len(a.history)-1).Chosen() {
-		a.closeTagsRight(j)
-	}
+	m.Item("Close").OnClick(func() { a.closeTag(j) })
+	m.Item("Close others").Disabled(len(a.history) <= 1).OnClick(func() { a.closeOtherTags(j) })
+	m.Item("Close to the Right").Disabled(j >= len(a.history)-1).OnClick(func() { a.closeTagsRight(j) })
 }
 
 // closeOtherTags drops every tag but j, with their views. The tag j
@@ -506,30 +645,24 @@ func (a *app) closeTagsRight(j int) {
 // shows, as one opened past the right edge does. It leaves the tags where
 // they are while the tag showing is the one it brought into view, so that
 // scrolling the tags can carry them away from it.
-func (a *app) revealTag(c *ui.Context) {
-	if a.tagShown == a.tag {
+func (a *app) revealTag(tag int, view float32) {
+	if a.tagShown == tag {
 		return
 	}
-	a.tagShown = a.tag
-	if a.tag < 0 {
+	if tag < 0 {
+		a.tagShown = tag
 		return
 	}
-	// The room the tags show in, as the frame before laid it out: the
-	// first frame has none to read yet, and a row opening with tags
-	// starts at the left anyway.
-	view := a.tagsRef.Bounds(c).W
-	if view <= 0 {
-		return
-	}
+	a.tagShown = tag
 	content := float32(len(a.history)) * tagWidth
-	left, right := float32(a.tag)*tagWidth, float32(a.tag+1)*tagWidth
-	x := a.tagScroll.X
+	left, right := float32(tag)*tagWidth, float32(tag+1)*tagWidth
+	x := a.tagScroll.X()
 	if left < x {
 		x = left
 	} else if right > x+view {
 		x = right - view
 	}
-	a.tagScroll.X = min(max(x, 0), max(content-view, 0))
+	a.tagScroll.ScrollTo(min(max(x, 0), max(content-view, 0)), 0)
 }
 
 // showPhoto shows p alone in the single image view.
@@ -560,7 +693,7 @@ func (a *app) showPhotoAt(i int) {
 			}
 		}
 		if at >= 0 {
-			a.tag = at
+			a.setTag(at)
 		} else {
 			a.addTag(p)
 		}
@@ -572,7 +705,7 @@ func (a *app) showPhotoAt(i int) {
 // does. When path is one of several chosen images, each chosen image gets
 // its own history tag, and the view steps through them alone; otherwise
 // path alone opens, and the view steps through the folder's images.
-func (a *app) openPhoto(c *ui.Context, path string) {
+func (a *app) openPhoto(path string) {
 	list, several := a.photos, false
 	if a.folderPick.selection.Has(path) {
 		chosen := make([]*photo, 0, a.folderPick.selection.Len())
@@ -593,7 +726,6 @@ func (a *app) openPhoto(c *ui.Context, path string) {
 		if i := photoIndex(a.photos, path); i >= 0 {
 			a.showPhotoAt(i)
 		}
-		c.Invalidate()
 		return
 	}
 	clicked := -1
@@ -605,7 +737,7 @@ func (a *app) openPhoto(c *ui.Context, path string) {
 	}
 	a.selectTag(clicked)
 	a.singlePhotos, a.single = list, at
-	c.Invalidate()
+	a.loadSingle()
 }
 
 // ensureTag makes p a history tag, adding one when it has none, and
@@ -642,6 +774,7 @@ func (a *app) showInTag(i int) {
 		a.addTag(a.singlePhotos[i])
 	} else {
 		a.history[a.tag] = a.singlePhotos[i].path
+		a.bumpSingle()
 	}
 	a.setSingleIn(a.singlePhotos, i)
 }
@@ -665,7 +798,7 @@ func (a *app) setSingleIn(list []*photo, i int) {
 	if i < 0 || i >= len(list) {
 		return
 	}
-	a.mode = viewSingle
+	a.setMode(viewSingle)
 	a.singlePhotos = list
 	a.single = i
 	a.loadSingle()
@@ -698,26 +831,30 @@ func (a *app) closeTag(j int) {
 	}
 	switch {
 	case len(a.history) == 0:
-		a.tag = -1
+		a.setTag(-1)
 		a.singleDragging = false
+		a.draggingSig.Set(false)
 		a.showFolders()
 	case j == a.tag:
 		a.selectTag(max(j-1, 0))
 	case a.tag > j:
-		a.tag--
+		a.setTag(a.tag - 1)
 	}
+	a.bumpSingle()
 }
 
 // addTag adds p to the header as the current tag.
 func (a *app) addTag(p *photo) {
 	if len(a.history) == 0 {
 		// The header starts over with the first tag it shows.
-		a.tagScroll = ui.ScrollState{}
+		a.tagScroll.ScrollTo(0, 0)
 		a.tagShown = -1
 	}
 	a.history = append(a.history, p.path)
-	a.tagViews = append(a.tagViews, tagView{zoom: minSingleZoom})
-	a.tag = len(a.history) - 1
+	a.tagViews = append(a.tagViews, newTagView())
+	a.zoomSig.Set(minSingleZoom)
+	a.setTag(len(a.history) - 1)
+	a.bumpSingle()
 }
 
 // selectTag makes tag j the current one, showing its photo. A tag of
@@ -726,8 +863,12 @@ func (a *app) selectTag(j int) {
 	if j < 0 || j >= len(a.history) {
 		return
 	}
-	a.tag = j
+	a.setTag(j)
 	a.singleDragging = false // the drag moved this tag's photo, not the next
+	a.draggingSig.Set(false)
+	if v := a.currentTagView(); v != nil {
+		a.zoomSig.Set(v.zoom)
+	}
 	if dir := filepath.Dir(a.history[j]); dir != a.selected {
 		a.pendingTag = j
 		a.selectDir(dir)
@@ -763,6 +904,7 @@ func (a *app) clearSingle() {
 	a.singleImg = nil
 	a.singleErr = nil
 	a.singleLoading = false
+	a.bumpSingle()
 }
 
 // showSingle shows the single image view again, on the tag it was on. An
@@ -772,7 +914,7 @@ func (a *app) showSingle() {
 	if a.mode == viewSingle {
 		return
 	}
-	a.mode = viewSingle
+	a.setMode(viewSingle)
 	if a.tag >= 0 && a.tag < len(a.history) {
 		a.selectTag(a.tag)
 		return
@@ -803,6 +945,17 @@ func (a *app) singlePhoto() *photo {
 	return a.singlePhotos[a.single]
 }
 
+// bumpSingle tells the single image view that what it shows changed.
+func (a *app) bumpSingle() {
+	a.singleRev.Update(func(n int) int { return n + 1 })
+}
+
+// setTag makes j the tag the view is on.
+func (a *app) setTag(j int) {
+	a.tag = j
+	a.tagSig.Set(j)
+}
+
 // loadSingle decodes the photo the single image view shows, large enough
 // for the window, on a goroutine. The photograph already in the grid
 // shows meanwhile, when the grid had asked for its thumbnail.
@@ -821,6 +974,7 @@ func (a *app) loadSingle() {
 	a.singleImg = nil
 	a.singleErr = nil
 	a.singleLoading = true
+	a.bumpSingle()
 	path := p.path
 	a.async(func() {
 		var (
@@ -850,6 +1004,7 @@ func (a *app) loadSingle() {
 			if err != nil {
 				log.Printf("decoding %s: %v", path, err)
 				a.singleErr = err
+				a.bumpSingle()
 				return
 			}
 			if svg != nil {
@@ -860,6 +1015,7 @@ func (a *app) loadSingle() {
 			if p.width == 0 || p.height == 0 {
 				p.width, p.height = width, height
 			}
+			a.bumpSingle()
 		})
 	})
 }

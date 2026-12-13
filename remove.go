@@ -15,26 +15,27 @@ type removeTarget struct {
 	dir  bool
 }
 
+// touchRemove tells the view that what Remove shows changed.
+func (a *app) touchRemove() { a.removeRev.Update(func(n int) int { return n + 1 }) }
+
 // removeMenuItems adds the item that moves targets to the trash to a
 // context menu.
-func (a *app) removeMenuItems(c *ui.Context, m *ui.Menu, targets []removeTarget) {
-	if m.Item("Remove").Chosen() {
-		a.startRemove(c, targets)
-	}
+func (a *app) removeMenuItems(m *ui.Menu, targets []removeTarget) {
+	m.Item("Remove").OnClick(func() { a.startRemove(targets) })
 }
 
 // removeMenuItem adds the item that moves path to the trash to a context
 // menu, dir telling that path is a folder.
-func (a *app) removeMenuItem(c *ui.Context, m *ui.Menu, path string, dir bool) {
-	a.removeMenuItems(c, m, []removeTarget{{path: path, dir: dir}})
+func (a *app) removeMenuItem(m *ui.Menu, path string, dir bool) {
+	a.removeMenuItems(m, []removeTarget{{path: path, dir: dir}})
 }
 
 // removeGridMenuItem adds the item that moves path to the trash to a
 // folders view cell's context menu, dir telling that path is a folder. When
 // path is one of the chosen items, it removes all of them, in the grid's
 // order.
-func (a *app) removeGridMenuItem(c *ui.Context, m *ui.Menu, path string, dir bool) {
-	a.removeMenuItems(c, m, a.removeTargets(path, dir))
+func (a *app) removeGridMenuItem(m *ui.Menu, path string, dir bool) {
+	a.removeMenuItems(m, a.removeTargets(path, dir))
 }
 
 // removeTargets returns the paths the Remove menu item of path applies to:
@@ -59,7 +60,7 @@ func (a *app) removeTargets(path string, dir bool) []removeTarget {
 
 // startRemove moves targets to the trash on a goroutine and takes them out
 // of the index too, reporting why it could not where the view shows it.
-func (a *app) startRemove(c *ui.Context, targets []removeTarget) {
+func (a *app) startRemove(targets []removeTarget) {
 	if len(targets) == 0 {
 		return
 	}
@@ -68,18 +69,19 @@ func (a *app) startRemove(c *ui.Context, targets []removeTarget) {
 		a.indexPath = ""
 		a.indexErr = ""
 		a.indexSkipped = 0
+		a.touchIndex()
 	}
 	a.removeGen++
 	gen := a.removeGen
 	a.removePath = targets[0].path
 	a.removeRunning = true
 	a.removeErr = ""
+	a.touchRemove()
 	trash := a.trash
 	if trash == nil {
 		trash = mygo.Shell.TrashItem
 	}
 	searcher := a.searcher
-	services := c.Services()
 	a.async(func() {
 		var (
 			removed []removeTarget
@@ -108,23 +110,10 @@ func (a *app) startRemove(c *ui.Context, targets []removeTarget) {
 			if err != nil {
 				a.removeErr = err.Error()
 			}
-			a.removePending = append(a.removePending, removed...)
-			services.Invalidate() // the frame after shows the folder without them
+			a.forgetRemoved(removed)
+			a.touchRemove()
 		})
 	})
-}
-
-// applyRemoved takes the paths earlier Removes moved to the trash out of the
-// folders view and the tree, before a frame reads them. A menu acts while a
-// frame builds, so the view changes on the frame after, when what it reads
-// is settled.
-func (a *app) applyRemoved() {
-	if len(a.removePending) == 0 {
-		return
-	}
-	removed := a.removePending
-	a.removePending = nil
-	a.forgetRemoved(removed)
 }
 
 // forgetRemoved takes the paths Remove moved to the trash out of the folders
@@ -138,7 +127,7 @@ func (a *app) forgetRemoved(removed []removeTarget) {
 	var goneDirs []string
 	for _, target := range removed {
 		gone[target.path] = true
-		a.folderPick.selection.Remove(target.path)
+		a.folderPick.selection.Delete(target.path)
 		if target.dir {
 			goneDirs = append(goneDirs, target.path)
 		}
@@ -162,13 +151,13 @@ func (a *app) forgetRemoved(removed []removeTarget) {
 			}
 		}
 		var open []string
-		for item := range a.tree.Open.All() {
+		for _, item := range a.treeOpen.PeekKeys() {
 			if item == dir || underRoot(dir, item) {
 				open = append(open, item)
 			}
 		}
 		for _, item := range open {
-			a.tree.Open.Remove(item)
+			a.treeOpen.Delete(item)
 		}
 	}
 	// Forget the removed folders among their parents' cached children.
@@ -186,6 +175,7 @@ func (a *app) forgetRemoved(removed []removeTarget) {
 		}
 		a.dirs[parent] = kept
 	}
+	a.treeRev.Update(func(n int) int { return n + 1 })
 	if folder := a.folderAfterRemoved(goneDirs); folder != a.selected {
 		a.selectDir(folder)
 		return
@@ -210,8 +200,8 @@ func (a *app) forgetRemoved(removed []removeTarget) {
 		}
 	}
 	a.folderPick.pivot = a.chosen
-	a.revealChosen, a.revealLaid = -1, false
-	a.tree.Generation++
+	a.revealChosen = -1
+	a.touchFolders()
 }
 
 // folderAfterRemoved returns the folder the folders view shows once the

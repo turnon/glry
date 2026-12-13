@@ -42,7 +42,7 @@ func (s *scoredSearcher) Clean(report func(searcher.CleanResult)) error { return
 // result is an image of dir with a score, as a search result.
 func result(dir, name string, score float64) searchResult {
 	return searchResult{
-		photo: &photo{path: filepath.Join(dir, name), name: name},
+		photo: newPhoto(filepath.Join(dir, name), name, 0),
 		score: score,
 	}
 }
@@ -76,10 +76,10 @@ func TestSearchViewGroupsByDir(t *testing.T) {
 	}
 	a := syncApp(root)
 	a.searcher = searcher
-	a.searchQuery = "pictures"
-	a.mode = viewSearch
+	a.setSearchQuery("pictures")
+	a.setMode(viewSearch)
 	a.runSearch()
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	tt.Frame()
 
 	if a.searchGroups != nil {
@@ -177,11 +177,11 @@ func TestSearchViewGroupsLoadBatchesSideways(t *testing.T) {
 	a := syncApp(root)
 	a.setCellSize(cellSize{width: 100, height: 100})
 	a.searcher = searcher
-	a.searchQuery = "pictures"
-	a.mode = viewSearch
-	a.searchGroup = true
+	a.setSearchQuery("pictures")
+	a.setMode(viewSearch)
+	a.setSearchGroup(true)
 	a.runSearch()
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	for range 3 {
 		tt.Frame()
 	}
@@ -202,11 +202,11 @@ func TestSearchViewGroupsLoadBatchesSideways(t *testing.T) {
 	// Scrolling the row to its right end shows its next batch, and once
 	// the loaded images run out, asks for the page holding more.
 	for range 6 {
-		if row.scroll.MaxX <= 0 {
+		if row.scroll.MaxX() <= 0 {
 			tt.Frame()
 			continue
 		}
-		row.scroll.X = row.scroll.MaxX
+		row.scroll.ScrollTo(row.scroll.MaxX(), 0)
 		tt.Frame()
 	}
 	if row.batches < 2 {
@@ -241,11 +241,11 @@ func TestSearchViewGroupsFillARow(t *testing.T) {
 	a := syncApp(root)
 	a.setCellSize(cellSize{width: 100, height: 100})
 	a.searcher = searcher
-	a.searchQuery = "pictures"
-	a.mode = viewSearch
-	a.searchGroup = true
+	a.setSearchQuery("pictures")
+	a.setMode(viewSearch)
+	a.setSearchGroup(true)
 	a.runSearch()
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	for range 5 {
 		tt.Frame()
 		if slices.Contains(searcher.asked, 2) {
@@ -266,11 +266,11 @@ func TestSearchGroupsRankNearestFirstForDistance(t *testing.T) {
 	beta := filepath.Join(root, "beta")
 	a := syncApp(root)
 	a.searchScoreAsc = true
-	a.searchGroup = true
-	a.searchResults = []searchResult{
+	a.setSearchGroup(true)
+	a.setResults([]searchResult{
 		result(alpha, "far.png", 0.2),
 		result(beta, "near.png", 0.1),
-	}
+	}, 0)
 	a.rebuildSearchGroups()
 	if len(a.searchGroups) != 2 || a.searchGroups[0].dir != beta || a.searchGroups[1].dir != alpha {
 		t.Fatalf("the rows are %+v, want the nearer %q before %q", a.searchGroups, beta, alpha)
@@ -291,18 +291,16 @@ func groupedSearchItems(t *testing.T, names ...string) (*app, *ui.Tester) {
 		path := filepath.Join(dir, name)
 		writePNG(t, path, indexColor(i+1))
 		results[i] = searchResult{
-			photo: &photo{path: path, name: name},
+			photo: newPhoto(path, name, 0),
 			score: float64(len(names)-i) / 10,
 		}
 	}
 	a := syncApp(root)
-	a.mode = viewSearch
-	a.searchResults = results
-	a.searchTotal = len(results)
-	a.searchPick = gridPick{pivot: -1, handles: make([]ui.Handle, len(results))}
-	a.searchGroup = true
+	a.setMode(viewSearch)
+	a.setResults(results, len(results))
+	a.setSearchGroup(true)
 	a.rebuildSearchGroups()
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	for range 3 {
 		tt.Frame()
 	}
@@ -312,7 +310,7 @@ func groupedSearchItems(t *testing.T, names ...string) (*app, *ui.Tester) {
 func TestGroupedSearchCmdClickChoosesSeveral(t *testing.T) {
 	a, tt := groupedSearchItems(t, "a1.png", "b1.png", "a2.png", "b2.png")
 	for _, name := range []string{"a1.png", "b2.png"} {
-		if err := tt.ClickWith(ui.Cmd, name); err != nil {
+		if err := clickWith(t, tt, ui.Cmd, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -344,7 +342,7 @@ func TestGroupedSearchShiftClickChoosesTheRange(t *testing.T) {
 	if err := tt.Click("a1.png"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.ClickWith(ui.Shift, "b1.png"); err != nil {
+	if err := clickWith(t, tt, ui.Shift, "b1.png"); err != nil {
 		t.Fatal(err)
 	}
 	if a.searchPick.selection.Len() != 3 {
@@ -374,9 +372,9 @@ func TestGroupedSearchDragChoosesTheImagesInItsRectangle(t *testing.T) {
 	a, tt := groupedSearchItems(t, "a1.png", "b1.png", "a2.png", "b2.png")
 	x, y := labelCenter(t, tt, "a1.png")
 	toX, toY := labelCenter(t, tt, "b2.png")
-	tt.Press(x, y)
-	tt.Move(toX, toY)
-	tt.Release(toX, toY)
+	tt.Press(ui.Point{X: x, Y: y}, 0)
+	tt.MoveTo(ui.Point{X: toX, Y: toY})
+	tt.Release(ui.Point{X: toX, Y: toY})
 	if a.searchPick.selection.Len() != 4 {
 		t.Fatalf("the drag chose %d grouped images, want 4: %+v", a.searchPick.selection.Len(), a.searchPick.selection)
 	}
@@ -385,7 +383,7 @@ func TestGroupedSearchDragChoosesTheImagesInItsRectangle(t *testing.T) {
 func TestGroupedSearchOpenOpensTheChosenImages(t *testing.T) {
 	a, tt := groupedSearchItems(t, "a1.png", "b1.png", "a2.png", "b2.png")
 	for _, name := range []string{"a1.png", "b2.png"} {
-		if err := tt.ClickWith(ui.Cmd, name); err != nil {
+		if err := clickWith(t, tt, ui.Cmd, name); err != nil {
 			t.Fatal(err)
 		}
 	}

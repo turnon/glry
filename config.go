@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/turnon/glry/embedding"
 )
@@ -442,6 +443,36 @@ func parseDimensions(s string, fallback int) (int, error) {
 
 // loadSettings reads path's config, applies its settings, and fills the
 // config view's form with them.
+// setConfigError says what the form could not read.
+func (a *app) setConfigError(msg string) {
+	a.configErr = msg
+	a.configErrSig.Set(msg)
+	a.configStatus = ""
+	a.configStatusErr = false
+	a.configStatusSig.Set("")
+	a.configFailedSig.Set(false)
+}
+
+// setConfigStatus says what Save did.
+func (a *app) setConfigStatus(msg string, failed bool) {
+	a.configStatus = msg
+	a.configStatusErr = failed
+	a.configStatusSig.Set(msg)
+	a.configFailedSig.Set(failed)
+	a.configErr = ""
+	a.configErrSig.Set("")
+}
+
+// configEdited clears the last status, as editing the form does.
+func (a *app) configEdited() {
+	a.setConfigError("")
+}
+
+// touchConfig tells the form that its backends changed.
+func (a *app) touchConfig() { a.configRev.Update(func(n int) int { return n + 1 }) }
+
+// loadSettings reads path's config, applies its settings, and fills the
+// config view's form with them.
 func (a *app) loadSettings(path string) {
 	a.configPath = path
 	s := loadConfig(path)
@@ -463,12 +494,11 @@ func (a *app) loadSettings(path string) {
 		},
 		Search: searchConfig{Way: s.backend, Backends: formBackends(s.backends)},
 	}
-	a.configErr = ""
+	a.setConfigError("")
 	if data, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(data))) > 0 && !json.Valid(data) {
-		a.configErr = "The config is not valid JSON; showing the defaults."
+		a.setConfigError("The config is not valid JSON; showing the defaults.")
 	}
-	a.configStatus = ""
-	a.configStatusErr = false
+	a.touchConfig()
 }
 
 // showConfig opens the config view.
@@ -476,22 +506,34 @@ func (a *app) showConfig() {
 	if a.mode == viewConfig {
 		return
 	}
-	a.mode = viewConfig
+	a.setMode(viewConfig)
 	a.clearSingle()
 }
 
 // configSection is a titled group of the config form, which shows a line
 // under its title, indents its fields, and shows the theme's hover fill
 // under the pointer.
-func configSection(c *ui.Context, title string, fn func()) {
-	t := c.Theme()
-	section := ui.Fieldset(c, title, func() {
-		ui.Divider(c)
-		ui.Column(c).Gap(t.Space(3)).Padding(0, 0, 0, t.Space(3)).Children(fn)
-	}).Padding(12).Radius(t.Radius).FillWidth()
-	if section.Hovered() {
-		section.Background(t.SurfaceHover)
-	}
+func configSection(title string, fn func()) {
+	ui.Fieldset(title, func() {
+		ui.Divider()
+		ui.Column().Style(s.Gap(themeSpace(3)), s.Padding(0, 0, 0, themeSpace(3))).Children(fn)
+	}).Style(
+		s.Padding(12), s.Radius(themeRadius()), s.Width(s.Fill),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+	)
+}
+
+// configTextInput is a text field of the config form: its signal mirrors
+// the app's plain value as the user edits it.
+func (a *app) configTextInput(value *string, placeholder string, width float32) ui.Element {
+	sig := ui.NewSignal(*value)
+	return ui.TextInput(sig).
+		Placeholder(placeholder).
+		OnChange(func() {
+			*value = sig.Peek()
+			a.configEdited()
+		}).
+		Style(s.Width(s.Fill), s.MaxWidth(width))
 }
 
 // configView edits the config file as a form: a section for each part of
@@ -499,71 +541,90 @@ func configSection(c *ui.Context, title string, fn func()) {
 // lists every backend after a radio button, whose index the form stores as
 // search.way, and adds a backend below them. Each backend shows the embed
 // it searches with.
-func (a *app) configView(c *ui.Context) {
-	t := c.Theme()
-	edited := func() {
-		a.configErr = ""
-		a.configStatus = ""
-	}
-	ui.Column(c).Fill().Background(t.Background).Padding(24).Gap(12).Children(func() {
-		ui.Text(c, "Config").FontSize(22).Bold()
-		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Form(c, func() {
-				configSection(c, "Cell", func() {
-					ui.Field(c, "Width", func() {
-						ui.TextInput(c, &a.config.Cell.Width).Placeholder(formatPixels(defaultCellWidth)).FillWidth().MaxWidth(100).OnChange(edited)
+func (a *app) configView() {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Padding(24), s.Gap(12)).Children(func() {
+		ui.Text("Config").Style(s.FontSize(22), s.FontWeight(s.Bold))
+		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
+			ui.Form(func() {
+				configSection("Cell", func() {
+					ui.Field("Width", func() {
+						a.configTextInput(&a.config.Cell.Width, formatPixels(defaultCellWidth), 100)
 					})
-					ui.Field(c, "Height", func() {
-						ui.TextInput(c, &a.config.Cell.Height).Placeholder(formatPixels(defaultCellHeight)).FillWidth().MaxWidth(100).OnChange(edited)
+					ui.Field("Height", func() {
+						a.configTextInput(&a.config.Cell.Height, formatPixels(defaultCellHeight), 100)
 					})
 				})
-				configSection(c, "Search", func() {
-					// A radio per backend chooses search.way, the index of
-					// the chosen backend in search.backends.
-					ui.RadioGroup(c, func() {
-						for i := range a.config.Search.Backends {
-							a.searchBackendField(c, i, edited)
-						}
-					}).Label("Backends")
-					ui.Button(c, "Add backend").AlignSelf(ui.Start).MarginStart(32).OnClick(a.addSearchBackend)
+				configSection("Search", func() {
+					a.searchBackendsForm()
+					ui.Button("Add backend").Style(s.AlignSelf(s.Start), s.MarginStart(32)).
+						OnClick(a.addSearchBackend)
 				})
-			}).FillWidth()
+			}).Style(s.Width(s.Fill))
 		})
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.PrimaryButton(c, "Save").OnClick(a.saveConfig)
-			if a.configErr != "" {
-				ui.Text(c, a.configErr).FontSize(12).TextColor(t.Danger)
+		a.configFooter()
+	})
+}
+
+// searchBackendsForm lists the backends of the form, each after the radio
+// that chooses it. The list is made anew as backends are added or removed.
+func (a *app) searchBackendsForm() {
+	ui.DynamicOn(a.configRev.Get, func(int) {
+		way := ui.NewSignal(a.config.Search.Way)
+		ui.RadioGroup(func() {
+			for i := range a.config.Search.Backends {
+				a.searchBackendField(i, way)
 			}
-			if a.configStatus != "" {
-				color := t.TextMuted
-				if a.configStatusErr {
-					color = t.Danger
-				}
-				ui.Text(c, a.configStatus).FontSize(12).TextColor(color)
+		}).Label("Backends")
+		ui.Watch(way.Get, func(v, prev wayIndex) {
+			if v == a.config.Search.Way {
+				return
 			}
-			if a.configPath != "" {
-				ui.Text(c, a.configPath).FontSize(11).TextColor(t.TextMuted).SingleLine().Tooltip(a.configPath)
-			}
+			a.config.Search.Way = v
+			a.configEdited()
 		})
+	})
+}
+
+// configFooter shows what Save did, and where the config is.
+func (a *app) configFooter() {
+	ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+		ui.PrimaryButton("Save").OnClick(a.saveConfig)
+		ui.Show(func() bool { return a.configErrSig.Get() != "" }, func() {
+			ui.Text(a.configErrSig).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+		})
+		ui.Show(func() bool { return a.configStatusSig.Get() != "" }, func() {
+			ui.Text(a.configStatusSig).Style(
+				s.FontSize(12),
+				s.TextColor(func() s.Color {
+					if a.configFailedSig.Get() {
+						return s.Palette.Danger
+					}
+					return s.Palette.TextMuted
+				}),
+			)
+		})
+		if a.configPath != "" {
+			ui.Text(a.configPath).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true)).
+				Tooltip(a.configPath)
+		}
 	})
 }
 
 // backendSection is a titled group inside a backend, with a line under its
 // title, so that a backend's database settings and its embedding settings
 // read apart.
-func backendSection(c *ui.Context, title string, fn func()) {
-	ui.Fieldset(c, title, func() {
-		ui.Divider(c)
+func backendSection(title string, fn func()) {
+	ui.Fieldset(title, func() {
+		ui.Divider()
 		fn()
-	}).FillWidth()
+	}).Style(s.Width(s.Fill))
 }
 
 // searchBackendField shows backend i of the form: the radio that chooses
 // it, the cross that removes it, the database it searches, and the embed it
 // searches with. A backend the form added shows a select for its way until
 // a save fixes it.
-func (a *app) searchBackendField(c *ui.Context, i int, edited func()) {
-	t := c.Theme()
+func (a *app) searchBackendField(i int, way *ui.Signal[wayIndex]) {
 	embedDefaults := embedding.DefaultEmbedConfig()
 	backend := &a.config.Search.Backends[i]
 	name := strings.TrimSpace(backend.Way)
@@ -571,54 +632,66 @@ func (a *app) searchBackendField(c *ui.Context, i int, edited func()) {
 		name = "new backend"
 	}
 	label := fmt.Sprintf("backend %d (%s)", i+1, name)
-	block := ui.Column(c).Gap(6).Shrink(0).FillWidth().Padding(6, 8).Radius(t.Radius)
-	if block.Hovered() {
-		block.Background(t.SurfacePressed)
-	}
+	hovered := ui.NewSignal(false)
+	block := ui.Column().Style(
+		s.Gap(6), s.Shrink(0), s.Width(s.Fill), s.Padding(6, 8), s.Radius(themeRadius()),
+		s.Hover(s.Background(s.Palette.SurfacePressed)),
+	).OnHover(func(in bool) { hovered.Set(in) })
 	block.Children(func() {
 		// The radio chooses the backend; its settings sit beside it as the
 		// backend's database and embedding sections.
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Start).Children(func() {
-			ui.Radio(c, &a.config.Search.Way, wayIndex(i), "").Label("Use " + label).OnChange(edited)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Start)).Children(func() {
+			ui.Radio(way, wayIndex(i), "").Label("Use " + label)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
 				// The way and the database it connects with: the DSN of the
 				// postgresql way, or the file of the sqlite way.
-				backendSection(c, "Database", func() {
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "Way:").FontSize(12).TextColor(t.TextMuted)
+				backendSection("Database", func() {
+					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Text("Way:").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 						if backend.draft {
-							ui.Select(c, &backend.Way, searchWayOptions()).Width(140).Label("Way of " + label).OnChange(edited)
-						} else {
-							ui.Text(c, name)
+							waySel := ui.NewSignal(strings.ToLower(strings.TrimSpace(backend.Way)))
+							ui.Select(waySel, searchWayOptions()).Style(s.Width(140)).Label("Way of " + label).
+								OnChange(func() {
+									backend.Way = waySel.Peek()
+									a.configEdited()
+								})
+							ui.Show(func() bool {
+								return strings.EqualFold(strings.TrimSpace(waySel.Get()), string(searchWayPostgresql))
+							}, func() {
+								a.dsnField(backend)
+							})
+							ui.Show(func() bool {
+								return strings.EqualFold(strings.TrimSpace(waySel.Get()), string(searchWaySQLite))
+							}, func() {
+								a.pathField(backend)
+							})
+							return
 						}
+						ui.Text(name)
 					})
-					switch {
-					case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWayPostgresql)):
-						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-							caption := ui.Text(c, "DSN:").FontSize(12).TextColor(t.TextMuted)
-							ui.TextInput(c, &backend.DSN).LabelledBy(caption).Placeholder("postgres://user:password@host:5432/dbname").Grow(1).MinWidth(0).MaxWidth(600).OnChange(edited)
-						})
-					case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWaySQLite)):
-						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-							caption := ui.Text(c, "Path:").FontSize(12).TextColor(t.TextMuted)
-							ui.TextInput(c, &backend.Path).LabelledBy(caption).Placeholder(defaultSQLitePath()).Grow(1).MinWidth(0).MaxWidth(600).OnChange(edited)
-						})
+					if !backend.draft {
+						switch {
+						case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWayPostgresql)):
+							a.dsnField(backend)
+						case strings.EqualFold(strings.TrimSpace(backend.Way), string(searchWaySQLite)):
+							a.pathField(backend)
+						}
 					}
 				})
 				// The embedding service: the address and model it asks, and
 				// the width of the vectors it returns.
-				backendSection(c, "Embedding", func() {
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						caption := ui.Text(c, "URL:").FontSize(12).TextColor(t.TextMuted)
-						ui.TextInput(c, &backend.Embed.URL).LabelledBy(caption).Placeholder(embedDefaults.URL).Grow(1).MinWidth(0).MaxWidth(300).OnChange(edited)
+				backendSection("Embedding", func() {
+					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+						caption := ui.Text("URL:").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						a.configTextInput(&backend.Embed.URL, embedDefaults.URL, 300).LabelledBy(caption)
 					})
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						caption := ui.Text(c, "Model:").FontSize(12).TextColor(t.TextMuted)
-						ui.TextInput(c, &backend.Embed.Model).LabelledBy(caption).Placeholder(embedDefaults.Model).Grow(1).MinWidth(0).MaxWidth(400).OnChange(edited)
+					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+						caption := ui.Text("Model:").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						a.configTextInput(&backend.Embed.Model, embedDefaults.Model, 400).LabelledBy(caption)
 					})
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						caption := ui.Text(c, "Dimensions:").FontSize(12).TextColor(t.TextMuted)
-						ui.TextInput(c, &backend.dimensions).LabelledBy(caption).Placeholder(strconv.Itoa(embedDefaults.Dimensions)).Grow(1).MinWidth(0).MaxWidth(100).OnChange(edited)
+					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+						caption := ui.Text("Dimensions:").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						a.configTextInput(&backend.dimensions, strconv.Itoa(embedDefaults.Dimensions), 100).LabelledBy(caption)
 					})
 				})
 			})
@@ -626,19 +699,37 @@ func (a *app) searchBackendField(c *ui.Context, i int, edited func()) {
 			// that the list stays quiet until a backend can be removed.
 			// It keeps its room while hidden, so that the backend does
 			// not change height as the pointer enters it.
-			remove := ui.ButtonBase(c).Label("Remove "+label).Shrink(0).
-				Padding(5, 6).Radius(t.Radius).TextColor(t.TextMuted).
+			remove := ui.ButtonBase().Label(func() string {
+				if hovered.Get() {
+					return "Remove " + label
+				}
+				return ""
+			}).
+				Style(s.Shrink(0), s.Padding(5, 6), s.Radius(themeRadius()),
+					s.TextColor(s.Palette.TextMuted),
+					s.Invisible(func() bool { return !hovered.Get() }),
+					s.Hover(s.TextColor(s.Palette.Danger))).
 				OnClick(func() { a.removeSearchBackend(i) })
-			if !block.Hovered() {
-				remove.Invisible()
-			}
-			if remove.Hovered() {
-				remove.TextColor(t.Danger)
-			}
 			remove.Children(func() {
-				ui.Icon(c, trashIcon).Size(12, 12)
+				ui.Icon(trashIcon).Style(s.Width(12), s.Height(12))
 			})
 		})
+	})
+}
+
+// dsnField is the row of a postgresql backend's DSN.
+func (a *app) dsnField(backend *searchBackend) {
+	ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+		caption := ui.Text("DSN:").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+		a.configTextInput(&backend.DSN, "postgres://user:password@host:5432/dbname", 600).LabelledBy(caption)
+	})
+}
+
+// pathField is the row of a sqlite backend's database file.
+func (a *app) pathField(backend *searchBackend) {
+	ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+		caption := ui.Text("Path:").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+		a.configTextInput(&backend.Path, defaultSQLitePath(), 600).LabelledBy(caption)
 	})
 }
 
@@ -653,8 +744,8 @@ func (a *app) addSearchBackend() {
 		dimensions: strconv.Itoa(embed.Dimensions),
 	})
 	a.config.Search.Way = wayIndex(len(a.config.Search.Backends) - 1)
-	a.configErr = ""
-	a.configStatus = ""
+	a.configEdited()
+	a.touchConfig()
 }
 
 // removeSearchBackend takes backend i out of the form, keeping search.way
@@ -677,8 +768,8 @@ func (a *app) removeSearchBackend(i int) {
 		chosen = 0
 	}
 	a.config.Search.Way = wayIndex(chosen)
-	a.configErr = ""
-	a.configStatus = ""
+	a.configEdited()
+	a.touchConfig()
 }
 
 // saveConfig reads the form, applies its settings, and writes them to the
@@ -687,35 +778,33 @@ func (a *app) removeSearchBackend(i int) {
 // why. A saved backend keeps the way it has: only a backend the form adds
 // chooses one.
 func (a *app) saveConfig() {
-	a.configErr = ""
-	a.configStatus = ""
-	a.configStatusErr = false
+	a.setConfigError("")
 
 	width, err := parsePixels(a.config.Cell.Width)
 	if err != nil {
-		a.configErr = "cell.width: " + err.Error()
+		a.setConfigError("cell.width: " + err.Error())
 		return
 	}
 	height, err := parsePixels(a.config.Cell.Height)
 	if err != nil {
-		a.configErr = "cell.height: " + err.Error()
+		a.setConfigError("cell.height: " + err.Error())
 		return
 	}
 	if len(a.config.Search.Backends) == 0 {
-		a.configErr = "search.backends: the search needs a backend"
+		a.setConfigError("search.backends: the search needs a backend")
 		return
 	}
 	backends := append([]searchBackend(nil), a.config.Search.Backends...)
 	for i := range backends {
 		way, err := parseSearchWay(backends[i].Way)
 		if err != nil {
-			a.configErr = fmt.Sprintf("search.backends[%d].way: %v", i, err)
+			a.setConfigError(fmt.Sprintf("search.backends[%d].way: %v", i, err))
 			return
 		}
 		embed := backends[i].Embed.WithDefaults()
 		dimensions, err := parseDimensions(backends[i].dimensions, embed.Dimensions)
 		if err != nil {
-			a.configErr = fmt.Sprintf("search.backends[%d].embed.dimensions: %v", i, err)
+			a.setConfigError(fmt.Sprintf("search.backends[%d].embed.dimensions: %v", i, err))
 			return
 		}
 		embed.Dimensions = dimensions
@@ -728,19 +817,19 @@ func (a *app) saveConfig() {
 	}
 	index := int(a.config.Search.Way)
 	if index < 0 || index >= len(backends) {
-		a.configErr = fmt.Sprintf("search.way: %d is not the index of a backend", index)
+		a.setConfigError(fmt.Sprintf("search.way: %d is not the index of a backend", index))
 		return
 	}
 	way, err := parseSearchWay(backends[index].Way)
 	if err != nil {
-		a.configErr = fmt.Sprintf("search.backends[%d].way: %v", index, err)
+		a.setConfigError(fmt.Sprintf("search.backends[%d].way: %v", index, err))
 		return
 	}
 	a.pgDSN = ""
 	if way == searchWayPostgresql {
 		dsn, err := postgresDSN(backends[index])
 		if err != nil {
-			a.configErr = "search.backends: " + err.Error()
+			a.setConfigError("search.backends: " + err.Error())
 			return
 		}
 		a.pgDSN = dsn
@@ -764,14 +853,14 @@ func (a *app) saveConfig() {
 	}
 	a.setCellSize(cellSize{width: width, height: height})
 	a.setSearcher(way)
+	a.touchConfig()
 	if a.configPath == "" {
-		a.configStatus = "Applied."
+		a.setConfigStatus("Applied.", false)
 		return
 	}
 	if err := writeConfig(a.configPath, cfg); err != nil {
-		a.configStatus = err.Error()
-		a.configStatusErr = true
+		a.setConfigStatus(err.Error(), true)
 		return
 	}
-	a.configStatus = "Saved."
+	a.setConfigStatus("Saved.", false)
 }
