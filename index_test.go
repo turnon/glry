@@ -8,7 +8,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/turnon/glry/searcher"
 )
 
@@ -36,7 +35,7 @@ func TestIndexFromAppFolderTreeMenu(t *testing.T) {
 	a := syncApp(dir)
 	sqliteAt(a, dbPath)
 	a.embed.SetURL(srv.URL)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.RightClick("Trips"); err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +95,7 @@ func TestIndexFromAppGalleryImageMenu(t *testing.T) {
 	a := syncApp(dir)
 	sqliteAt(a, dbPath)
 	a.embed.SetURL(srv.URL)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.RightClick("beach.png"); err != nil {
 		t.Fatal(err)
 	}
@@ -195,8 +194,7 @@ func TestSearchViewTellsIndexInCorner(t *testing.T) {
 	writePNG(t, alpha, color.RGBA{R: 255, A: 255})
 	a := syncApp(root)
 	a.showSearch()
-	a.searchResults = []searchResult{{photo: &photo{path: alpha, name: "alpha.png"}, score: 0.5}}
-	a.searchTotal = 1
+	a.setResults([]searchResult{{photo: newPhoto(alpha, "alpha.png", 0), score: 0.5}}, 1)
 	a.searchedNoMore = true
 	a.indexPath = filepath.Join(root, "Trips")
 	a.indexCount = 2
@@ -204,7 +202,7 @@ func TestSearchViewTellsIndexInCorner(t *testing.T) {
 	a.indexSkipped = 1
 	a.indexRunning = true
 	a.indexQueue = []indexTarget{{path: "Another"}}
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	tt.Frame()
 
 	corner, ok := tt.Find("Indexing 2/12 and 1 queued, 1 skipped. Showing 1/1")
@@ -217,6 +215,7 @@ func TestSearchViewTellsIndexInCorner(t *testing.T) {
 
 	a.indexRunning = false
 	a.indexSkipped = 0
+	a.touchIndex()
 	tt.Frame()
 	if tt.HasText("Indexing") || tt.HasText("Indexed") {
 		t.Errorf("the view still tells about the finished index: %q", tt.Texts())
@@ -227,12 +226,14 @@ func TestSearchViewTellsIndexInCorner(t *testing.T) {
 
 	// An index that left images out keeps telling how many it skipped.
 	a.indexSkipped = 2
+	a.touchIndex()
 	tt.Frame()
 	if _, ok := tt.Find("Indexed 12 images, 2 skipped. Showing 1/1"); !ok {
 		t.Errorf("the view does not count the images the index skipped: %q", tt.Texts())
 	}
 
 	a.indexErr = "database is locked"
+	a.touchIndex()
 	tt.Frame()
 	if _, ok := tt.Find("Can't index Trips. Showing 1/1"); !ok {
 		t.Errorf("the view does not say why the index stopped: %q", tt.Texts())

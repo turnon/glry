@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -22,9 +23,19 @@ const (
 // scrolls sideways, how many batches of images it shows, and the offset
 // it last considered for loading the next batch.
 type searchDirRow struct {
-	scroll  ui.ScrollState
-	batches int
-	atX     float32
+	scroll     *ui.ScrollState
+	batches    int
+	batchesSig *ui.Signal[int]
+	atX        float32
+}
+
+func newSearchDirRow() *searchDirRow {
+	return &searchDirRow{scroll: ui.NewScrollState(), batches: 1, batchesSig: ui.NewSignal(1)}
+}
+
+func (r *searchDirRow) setBatches(n int) {
+	r.batches = n
+	r.batchesSig.Set(n)
 }
 
 // searchGroup is one directory's images among the search results, most
@@ -40,14 +51,13 @@ type searchGroup struct {
 }
 
 // searchGroupFit is how many images fit across a row, from the width the
-// list had in the last frame. It is 0 before the list has a width.
-func (a *app) searchGroupFit(c *ui.Context) int {
-	w := a.searchGroupList.Bounds(c).W
+// window's content has.
+func (a *app) searchGroupFit(windowWidth float32) int {
+	w := windowWidth - railWidth - 1 - 2*searchGroupPad
 	if w <= 0 || a.cellWidth <= 0 {
 		return 0
 	}
-	w -= 2 * searchGroupPad
-	gap := c.Theme().Space(2)
+	gap := themeSpace(2)
 	return max(1, int((w+gap)/(a.cellWidth+gap)))
 }
 
@@ -72,19 +82,17 @@ func (a *app) resetSearchGroups() {
 	a.searchGroupFlat = nil
 	a.searchGroupChosen = -1
 	a.searchGroupRows = map[string]*searchDirRow{}
-	a.searchGroupList = ui.ListState{}
 }
 
 // toggleSearchGroup switches the results between the grid and the rows
 // grouped by directory, keeping the images chosen.
 func (a *app) toggleSearchGroup() {
 	a.resetSearchGroups()
-	a.searchPick.pivot = -1
-	a.searchPick.handles = make([]ui.Handle, len(a.searchResults))
-	a.searchPick.built = a.searchPick.built[:0]
+	a.searchPick = newGridPick()
 	if a.searchGroup {
 		a.rebuildSearchGroups()
 	}
+	a.touchSearch()
 }
 
 // rebuildSearchGroups groups the results loaded so far by their
@@ -98,7 +106,13 @@ func (a *app) rebuildSearchGroups() {
 			chosen = result.photo.path
 		}
 	}
-	byDir := make(map[string]*searchGroup)
+	// Each directory keeps the group it had, so that the row showing it, and
+	// the place the row scrolls, last as the results load.
+	was := make(map[string]*searchGroup, len(a.searchGroups))
+	for _, g := range a.searchGroups {
+		was[g.dir] = g
+	}
+	byDir := make(map[string]*searchGroup, len(a.searchResults))
 	groups := make([]*searchGroup, 0, len(a.searchResults))
 	for i, result := range a.searchResults {
 		if result.photo == nil {
@@ -107,7 +121,11 @@ func (a *app) rebuildSearchGroups() {
 		dir := filepath.Dir(result.photo.path)
 		g := byDir[dir]
 		if g == nil {
-			g = &searchGroup{dir: dir, abs: absSearchDir(dir)}
+			g = was[dir]
+			if g == nil {
+				g = &searchGroup{dir: dir, abs: absSearchDir(dir)}
+			}
+			g.results = nil
 			byDir[dir] = g
 			groups = append(groups, g)
 		}
@@ -120,7 +138,7 @@ func (a *app) rebuildSearchGroups() {
 		g.score = a.searchResults[g.results[0]].score
 		row := a.searchGroupRows[g.dir]
 		if row == nil {
-			row = &searchDirRow{}
+			row = newSearchDirRow()
 			a.searchGroupRows[g.dir] = row
 		}
 		g.row = row
@@ -145,7 +163,7 @@ func (a *app) rebuildSearchGroups() {
 	a.searchGroupFlat = a.searchGroupFlat[:0]
 	for _, g := range groups {
 		g.start = len(a.searchGroupFlat)
-		a.searchGroups = append(a.searchGroups, *g)
+		a.searchGroups = append(a.searchGroups, g)
 		for _, i := range g.results {
 			a.searchGroupFlat = append(a.searchGroupFlat, i)
 		}
@@ -159,9 +177,6 @@ func (a *app) rebuildSearchGroups() {
 				break
 			}
 		}
-	}
-	if len(a.searchPick.handles) < len(a.searchGroupFlat) {
-		a.searchPick.handles = make([]ui.Handle, len(a.searchResults))
 	}
 }
 
@@ -204,21 +219,31 @@ func (a *app) searchGroupResult(i int) (searchResult, bool) {
 // them, in the order the rows and their images show.
 func (a *app) searchGroupGridModel() gridModel {
 	return gridModel{
-		pick:     &a.searchPick,
-		selected: &a.searchGroupChosen,
-		count:    func() int { return len(a.searchGroupFlat) },
+		pick:      &a.searchPick,
+		chosen:    func() int { return a.searchGroupChosen },
+		setChosen: func(i int) { a.searchGroupChosen = i },
+		count:     func() int { return len(a.searchGroupFlat) },
 		key: func(i int) string {
 			if result, ok := a.searchGroupResult(i); ok && result.photo != nil {
 				return result.photo.path
 			}
 			return ""
 		},
-		open: func(c *ui.Context, i int) {
+		indexOf: func(key string) int {
+			for i := range a.searchGroupFlat {
+				if result, ok := a.searchGroupResult(i); ok && result.photo != nil && result.photo.path == key {
+					return i
+				}
+			}
+			return -1
+		},
+		open: func(i int) {
 			if result, ok := a.searchGroupResult(i); ok && result.photo != nil {
 				a.searchGroupChosen = i
-				a.openSearchPhotos(c, result.photo.path)
+				a.openSearchPhotos(result.photo.path)
 			}
 		},
+		grid: func() ui.Element { return a.groupListEl },
 	}
 }
 
@@ -226,170 +251,141 @@ func (a *app) searchGroupGridModel() gridModel {
 // one directory's images, most matched first, and scrolls sideways: it
 // builds enough images to fill it and one more, and loads the next batch
 // as the row scrolls to its end.
-func (a *app) searchGroupsView(c *ui.Context) {
+func (a *app) searchGroupsView() {
 	if len(a.searchResults) == 0 {
 		return
 	}
 	if a.searchGroups == nil {
 		a.rebuildSearchGroups()
 	}
-	fit := a.searchGroupFit(c)
-	fitKnown := fit > 0
-	if !fitKnown {
-		fit = 1
-		c.Invalidate() // the list has no width to count a batch with yet
-	}
-	m := a.searchGroupGridModel()
-	a.searchPick.built = a.searchPick.built[:0]
-	more := false
-	var built []*searchGroup
-	a.searchGroupList.Key = func(i int) any {
-		if i >= 0 && i < len(a.searchGroups) {
-			return a.searchGroups[i].dir
-		}
-		return i
-	}
-	a.searchGroupList.Label = func(i int) string {
-		if i >= 0 && i < len(a.searchGroups) {
-			return rootName(a.searchGroups[i].dir)
-		}
-		return ""
-	}
-	a.searchGroupList.EndReached = func(int) { a.loadMoreSearch() }
-	list := ui.List(c, &a.searchGroupList, len(a.searchGroups), func(i int) {
-		if i < 0 || i >= len(a.searchGroups) {
+	size := ui.Current().Size()
+	fit := ui.NewMemoFunc(func() int { return a.searchGroupFit(size.Get().Width) }, nil)
+	ui.Watch(fit.Get, func(n, prev int) {
+		if n <= 0 {
 			return
 		}
-		g := &a.searchGroups[i]
-		built = append(built, g)
-		if a.groupRowWantsMore(g, fit) {
-			more = true
+		a.groupFit = n
+		if a.groupsNeedMore(n) {
+			a.loadMoreSearch()
 		}
-		a.searchGroupRow(c, fit, m, g)
-	}).Grow(1).Padding(searchGroupPad)
+	})
+	groups := func() []*searchGroup {
+		a.searchRev.Get()
+		return a.searchGroups
+	}
+	list := ui.List(groups, func(g *searchGroup) string { return g.dir }, func(g *searchGroup, r ui.ListRow) {
+		a.searchGroupRow(g, fit)
+	}).Label("Directories").
+		Style(s.Grow(1), s.Padding(searchGroupPad))
+	list.EndReached(func(int) { a.loadMoreSearch() })
 	list.DrawOver(func(p *ui.Painter, r ui.Rect) { a.paintGridDrag(p, r, &a.searchPick) })
-	if more || (fitKnown && a.searchGroupsNeedMore(fit, built)) {
-		a.loadMoreSearch()
-	}
+	a.groupListEl = list.Element
 }
 
-// groupRowWantsMore reveals a row's next batch once the user scrolls it
-// to its end, and reports whether that batch must ask for more results.
-func (a *app) groupRowWantsMore(g *searchGroup, fit int) bool {
-	row := g.row
-	if row == nil {
-		return false
-	}
-	if row.batches < 1 {
-		row.batches = 1
-	}
-	if row.scroll.MaxX <= 0 {
-		row.atX = row.scroll.X
-		return false
-	}
-	if row.scroll.X == row.atX {
-		return false
-	}
-	row.atX = row.scroll.X
-	if row.scroll.X < row.scroll.MaxX-a.cellWidth/2 {
-		return false
-	}
-	shown := min(len(g.results), row.batches*fit+1)
-	row.batches++
-	return shown >= len(g.results)
-}
-
-// searchGroupsNeedMore asks for another page when a row in view has too
-// few images to fill its batch, or when the rows in view show their ends
-// and leave room below them, so that results in directories not loaded yet
-// do not wait for a scroll they cannot make.
-func (a *app) searchGroupsNeedMore(fit int, groups []*searchGroup) bool {
-	if a.searchLoading || a.searchingMore || a.searchedNoMore ||
+// groupsNeedMore asks for another page when a row in view has too few
+// images to fill its batch, so that results in directories not loaded yet
+// show as they come.
+func (a *app) groupsNeedMore(fit int) bool {
+	if fit <= 0 || a.searchLoading || a.searchingMore || a.searchedNoMore ||
 		len(a.searchResults) >= a.searchTotal {
 		return false
 	}
-	for _, g := range groups {
+	for _, g := range a.searchGroups {
 		row := g.row
 		if row != nil && row.batches*fit+1 > len(g.results) {
 			return true // not enough results yet to fill this row's batch
 		}
 	}
-	if !a.searchGroupList.AtEnd() {
-		return false
-	}
-	for _, g := range groups {
-		row := g.row
-		if row == nil {
-			continue
-		}
-		if row.batches*fit+1 < len(g.results) {
-			return false // this row still has loaded images to show
-		}
-		if row.scroll.MaxX > 0 && row.scroll.X < row.scroll.MaxX-1 {
-			return false // the user can scroll this row toward more
-		}
-	}
-	return true
+	return false
 }
 
 // showSearchGroupDir jumps from a grouped row's directory to the folders
 // view showing it.
-func (a *app) showSearchGroupDir(c *ui.Context, dir string) {
+func (a *app) showSearchGroupDir(dir string) {
 	a.showFolders()
 	a.selectDir(dir)
-	c.Invalidate()
 }
 
 // searchGroupRow shows a directory in the grouped results: its name, the
 // images loaded for it in a row that scrolls sideways, and the batch the
 // row shows so far.
-func (a *app) searchGroupRow(c *ui.Context, fit int, m gridModel, g *searchGroup) {
-	t := c.Theme()
+func (a *app) searchGroupRow(g *searchGroup, fit *ui.Memo[int]) {
 	row := g.row
 	if row == nil {
 		return
 	}
 	gen := a.searchGen
-	limit := min(len(g.results), row.batches*fit+1)
-	gap := t.Space(2)
-	rowEl := ui.Column(c).FillWidth().Gap(4).
-		Padding(t.Space(2), 0, 0, 0).Margin(0, 0, t.Space(3), 0)
-	hovered := rowEl.Hovered()
-	if hovered {
-		rowEl.Background(t.SurfaceHover).Radius(t.Radius)
-	}
-	rowEl.Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).PaddingX(t.Space(2)).Children(func() {
+	m := a.searchGroupGridModel()
+	gap := themeSpace(2)
+	ui.Column().Style(
+		s.Width(s.Fill), s.Gap(4), s.Padding(themeSpace(2), 0, 0, 0),
+		s.Margin(0, 0, themeSpace(3), 0),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+	).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.PaddingX(themeSpace(2))).Children(func() {
 			name := a.searchGroupLabel(g.dir)
-			button := ui.ButtonBase(c).Label(name).Tooltip(g.dir).Cursor(ui.CursorPointer).
-				OnClick(func() { a.showSearchGroupDir(c, g.dir) })
-			button.Children(func() {
-				label := ui.Text(c, name).FontSize(12).SingleLine()
-				if button.Hovered() {
-					label.TextColor(t.Accent)
-				} else {
-					label.TextColor(t.TextMuted)
-				}
-			})
-			ui.Text(c, fmt.Sprintf("%d/%d", limit, len(g.results))).
-				FontSize(10).TextColor(t.TextMuted).
+			ui.Text(name).Style(
+				s.FontSize(12), s.SingleLine(true), s.TextColor(s.Palette.TextMuted),
+				s.Hover(s.TextColor(s.Palette.Accent)),
+			).Tooltip(g.dir).OnClick(func() { a.showSearchGroupDir(g.dir) })
+			ui.Text(func() string {
+				a.searchRev.Get()
+				limit := min(len(g.results), row.batchesSig.Get()*fit.Get()+1)
+				return fmt.Sprintf("%d/%d", limit, len(g.results))
+			}).Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted)).
 				Tooltip("Images shown of those loaded for this directory")
 		})
-		ui.ScrollHorizontal(c).FillWidth().Height(a.cellHeight+searchGroupBarWidth+searchGroupBarGap).
-			TrackScroll(&row.scroll).
-			Scrollbars(hovered).KeepScrollbars(hovered).
+		box := ui.Row().Style(
+			s.Width(s.Fill), s.Height(a.cellHeight+searchGroupBarWidth+searchGroupBarGap),
+			s.Gap(gap), s.Align(s.Stretch), s.Overflow(s.ScrollX),
+		).TrackScroll(row.scroll).
+			Scrollbars(true).KeepScrollbars(true).
 			ScrollbarAxes(true, false).
 			ScrollbarStyle(ui.ScrollbarStyle{
 				TrackWidth: searchGroupBarWidth,
 				ThumbWidth: 4,
 				MinLength:  24,
-			}).
-			Children(func() {
-				ui.Row(c).Gap(gap).AlignItems(ui.Stretch).Children(func() {
-					for k := 0; k < limit; k++ {
-						a.searchResultCell(c, gen, m, g.start+k, g.results[k], a.cellWidth, a.cellHeight)
-					}
-				})
 			})
+		box.Children(func() {
+			visible := ui.NewMemoFunc(func() []searchResult {
+				limit := min(len(g.results), row.batchesSig.Get()*fit.Get()+1)
+				a.searchRev.Get()
+				out := make([]searchResult, 0, limit)
+				for _, i := range g.results[:limit] {
+					if i >= 0 && i < len(a.searchResults) {
+						out = append(out, a.searchResults[i])
+					}
+				}
+				return out
+			}, nil)
+			ui.For(visible, searchResultKey, func(result searchResult) {
+				a.searchResultCell(gen, m, result, a.cellWidth, a.cellHeight)
+			})
+		})
+		ui.Watch(func() [3]float32 {
+			return [3]float32{
+				row.scroll.X(),
+				row.scroll.MaxX(),
+				float32(row.batchesSig.Get()),
+			}
+		}, func(cur, prev [3]float32) {
+			if row.scroll.MaxX() <= 0 {
+				row.atX = row.scroll.X()
+				return
+			}
+			if row.scroll.X() == row.atX {
+				return
+			}
+			row.atX = row.scroll.X()
+			if row.scroll.X() < row.scroll.MaxX()-a.cellWidth/2 {
+				return
+			}
+			shown := min(len(g.results), (row.batches+1)*fit.Peek()+1)
+			row.setBatches(row.batches + 1)
+			a.touchSearch()
+			if shown >= len(g.results) {
+				a.loadMoreSearch()
+			}
+		})
 	})
 }

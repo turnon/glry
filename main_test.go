@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/turnon/glry/searcher"
 )
@@ -168,9 +169,7 @@ func openCell(t *testing.T, tt *ui.Tester, name string) {
 	if !ok {
 		t.Fatalf("%q is not shown: %q", name, tt.Texts())
 	}
-	x, y := cell.X+cell.W/2, cell.Y+cell.H/2
-	tt.ClickAt(x, y)
-	tt.ClickAt(x, y)
+	doubleClick(tt, cell.Center())
 }
 
 // sidebarHas reports whether s shows in the left sidebar, not the folders
@@ -200,6 +199,24 @@ func writePNGSize(t *testing.T, path string, w, h int, c color.Color) {
 	}
 }
 
+// writeSplitPNG writes a picture whose left half is red and right half
+// blue, which tells how much of it a cell shows: fitted whole, both show;
+// cropped to its first pixels, only red does.
+func writeSplitPNG(t *testing.T, path string, w, h int) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	mid := w / 2
+	draw.Draw(img, image.Rect(0, 0, mid, h), &image.Uniform{C: color.RGBA{R: 255, A: 255}}, image.Point{}, draw.Src)
+	draw.Draw(img, image.Rect(mid, 0, w, h), &image.Uniform{C: color.RGBA{B: 255, A: 255}}, image.Point{}, draw.Src)
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestViewShowsFolderImages(t *testing.T) {
 	root := t.TempDir()
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
@@ -215,7 +232,7 @@ func TestViewShowsFolderImages(t *testing.T) {
 	}
 
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	for _, name := range []string{"alpha.png", "beta.png", "Trips", "Empty"} {
 		if !tt.HasText(name) {
@@ -225,7 +242,7 @@ func TestViewShowsFolderImages(t *testing.T) {
 	if len(a.items) != 4 || !a.items[0].dir || !a.items[1].dir || a.items[2].dir || a.items[3].dir {
 		t.Fatalf("folders items are %+v, want two folders before two images", a.items)
 	}
-	if a.photos[0].img == nil {
+	if a.photos[0].img.Peek() == nil {
 		t.Error("the first thumbnail did not load")
 	}
 	if !tt.HasText("2 images,") {
@@ -256,6 +273,67 @@ func TestViewShowsFolderImages(t *testing.T) {
 	}
 }
 
+// A thumbnail fits the room its cell leaves for it rather than drawing at
+// the bitmap's own size, cropped by the cell's edge.
+func TestFolderThumbnailFitsItsCell(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "split.png")
+	writeSplitPNG(t, path, 400, 200)
+
+	a := syncApp(root)
+	tt := newTester(t, a.view, 1000, 640)
+	for range 3 {
+		tt.Frame()
+	}
+	cell := a.folderPick.handles[path].Bounds()
+	shot := tt.Image()
+	var red, blue int
+	for y := int(cell.Y) + 2; y < int(cell.Y+cell.H)-2; y++ {
+		for x := int(cell.X) + 2; x < int(cell.X+cell.W)-2; x++ {
+			r, g, b, _ := shot.At(x, y).RGBA()
+			r, g, b = r>>8, g>>8, b>>8
+			switch {
+			case r > 200 && g < 80 && b < 80:
+				red++
+			case b > 200 && r < 80 && g < 80:
+				blue++
+			}
+		}
+	}
+	if red+blue < 1000 || red < blue/2 || blue < red/2 {
+		t.Errorf("the thumbnail shows %d red and %d blue pixels in its cell %v, want both halves of the picture", red, blue, cell)
+	}
+}
+
+// The dimensions a cell shows follow its thumbnail's decode, which lands
+// after the cell was first built.
+func TestFolderImageDimensionsFollowTheThumbnail(t *testing.T) {
+	root := t.TempDir()
+	writePNGSize(t, filepath.Join(root, "wide.png"), 140, 90, color.RGBA{G: 255, A: 255})
+
+	a := newApp(root)
+	var jobs []func()
+	a.async = func(fn func()) { jobs = append(jobs, fn) }
+	a.start()
+	tt := newTester(t, a.view, 900, 600)
+	tt.Frame()
+	if tt.HasText("140 × 90") {
+		t.Fatalf("the dimensions show before the thumbnail decoded: %q", tt.Texts())
+	}
+	for len(jobs) > 0 {
+		job := jobs[0]
+		jobs = jobs[1:]
+		job()
+		tt.Frame()
+	}
+	for range 2 {
+		tt.Frame()
+	}
+	if !tt.HasText("140 × 90") {
+		t.Errorf("the dimensions do not follow the decoded thumbnail: %q", tt.Texts())
+	}
+}
+
 func TestTreeLoadsChildrenWhenOpened(t *testing.T) {
 	root := t.TempDir()
 	trips := filepath.Join(root, "Trips")
@@ -266,7 +344,7 @@ func TestTreeLoadsChildrenWhenOpened(t *testing.T) {
 	writePNG(t, filepath.Join(italy, "colosseum.png"), color.RGBA{R: 200, G: 120, A: 255})
 
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 900, 600)
+	tt := newTester(t, a.view, 900, 600)
 	if sidebarHas(a, tt, "Italy") {
 		t.Fatalf("a closed folder's child shows in the tree: %q", tt.Texts())
 	}
@@ -311,7 +389,7 @@ func TestTreeScrollsSidewaysForLongNames(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := syncApp(root)
-		return a, ui.NewTester(a.view, 900, 600)
+		return a, newTester(t, a.view, 900, 600)
 	}
 
 	// A name wider than the sidebar scrolls sideways, the pointer over its
@@ -322,9 +400,9 @@ func TestTreeScrollsSidewaysForLongNames(t *testing.T) {
 	if !ok {
 		t.Fatalf("the long folder's row is not shown: %q", tt.Texts())
 	}
-	tt.Move(row.X+10, row.Y+row.H/2)
+	tt.MoveTo(ui.Point{X: row.X + 10, Y: row.Y + row.H/2})
 	before := treeBand(a, tt, row)
-	tt.Scroll(row.X+10, row.Y+row.H/2, 80, 0)
+	tt.Scroll(ui.Point{X: row.X + 10, Y: row.Y + row.H/2}, 80, 0)
 	if after := treeBand(a, tt, row); bytes.Equal(before, after) {
 		t.Error("the tree did not scroll sideways for a name wider than it")
 	}
@@ -335,9 +413,9 @@ func TestTreeScrollsSidewaysForLongNames(t *testing.T) {
 	if !ok {
 		t.Fatalf("the folder's row is not shown: %q", tt.Texts())
 	}
-	tt.Move(row.X+10, row.Y+row.H/2)
+	tt.MoveTo(ui.Point{X: row.X + 10, Y: row.Y + row.H/2})
 	before = treeBand(a, tt, row)
-	tt.Scroll(row.X+10, row.Y+row.H/2, 80, 0)
+	tt.Scroll(ui.Point{X: row.X + 10, Y: row.Y + row.H/2}, 80, 0)
 	if after := treeBand(a, tt, row); !bytes.Equal(before, after) {
 		t.Error("the tree scrolled sideways for a name that fits")
 	}
@@ -348,7 +426,7 @@ func TestRailSwitchesViews(t *testing.T) {
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
 	writePNG(t, filepath.Join(root, "beta.png"), color.RGBA{G: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	if a.mode != viewFolders {
 		t.Fatalf("the window starts in view %d, want the folders view", a.mode)
@@ -381,16 +459,14 @@ func TestSingleViewOpensPhoto(t *testing.T) {
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
 	writePNG(t, filepath.Join(root, "beta.png"), color.RGBA{G: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	// A double click opens that photo alone, with a tag for it.
 	cell, ok := tt.Find("beta.png")
 	if !ok {
 		t.Fatalf("the image cell is not shown: %q", tt.Texts())
 	}
-	x, y := cell.X+cell.W/2, cell.Y+cell.H/2
-	tt.ClickAt(x, y)
-	tt.ClickAt(x, y)
+	doubleClick(tt, cell.Center())
 	if a.mode != viewSingle || a.single != 1 || !tt.HasText("beta.png") {
 		t.Errorf("double clicking beta.png shows view %d image %d: %q", a.mode, a.single, tt.Texts())
 	}
@@ -425,7 +501,7 @@ func TestSingleViewFooterTellsImagePlace(t *testing.T) {
 	writePNG(t, filepath.Join(root, "beta.png"), color.RGBA{G: 255, A: 255})
 	writePNG(t, filepath.Join(root, "gamma.png"), color.RGBA{B: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	openCell(t, tt, "beta.png")
 	tt.Frame()
@@ -467,15 +543,13 @@ func TestSingleViewFooterCountsItsOwnFolder(t *testing.T) {
 	writePNG(t, sunset, color.RGBA{G: 255, A: 255})
 
 	a := syncApp(root)
-	a.mode = viewSearch
-	a.searchResults = []searchResult{
-		{photo: &photo{path: sunset, name: "sunset.png"}},
-		{photo: &photo{path: alpha, name: "alpha.png"}},
-		{photo: &photo{path: beach, name: "beach.png"}},
-	}
-	a.searchTotal = 3
-	a.searchPick = gridPick{pivot: -1, handles: make([]ui.Handle, 3)}
-	tt := ui.NewTester(a.view, 1000, 640)
+	a.setMode(viewSearch)
+	a.setResults([]searchResult{
+		{photo: newPhoto(sunset, "sunset.png", 0)},
+		{photo: newPhoto(alpha, "alpha.png", 0)},
+		{photo: newPhoto(beach, "beach.png", 0)},
+	}, 3)
+	tt := newTester(t, a.view, 1000, 640)
 	tt.Frame()
 
 	openCell(t, tt, "sunset.png")
@@ -506,7 +580,7 @@ func TestTagsSurviveOpeningAnotherFolder(t *testing.T) {
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
 	writePNG(t, filepath.Join(trips, "beach.png"), color.RGBA{B: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	// Open alpha.png: it becomes the only tag.
 	openCell(t, tt, "alpha.png")
@@ -557,7 +631,7 @@ func TestArrowsRenameCurrentTagOnly(t *testing.T) {
 	writePNG(t, filepath.Join(root, "beta.png"), color.RGBA{G: 255, A: 255})
 	writePNG(t, filepath.Join(root, "gamma.png"), color.RGBA{B: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	// Show alpha, then beta from the folders view: each opens a tag.
 	openCell(t, tt, "alpha.png")
@@ -601,7 +675,7 @@ func TestClosingTags(t *testing.T) {
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
 	writePNG(t, filepath.Join(root, "beta.png"), color.RGBA{G: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	// Show alpha, then beta from the folders view: each opens a tag.
 	openCell(t, tt, "alpha.png")
@@ -660,7 +734,7 @@ func TestTagContextMenuClosesTags(t *testing.T) {
 	writePNG(t, filepath.Join(root, "beta.png"), color.RGBA{G: 255, A: 255})
 	writePNG(t, filepath.Join(root, "gamma.png"), color.RGBA{B: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	// Open the three photos, each with its own tag; the last one shows.
 	for i := range a.photos {
@@ -733,101 +807,99 @@ func TestSingleImageZoomsAndPans(t *testing.T) {
 	root := t.TempDir()
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
 	a := syncApp(root)
-	var ctx *ui.Context
-	tt := ui.NewTester(func(c *ui.Context) { ctx = c; a.view(c) }, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	openCell(t, tt, "alpha.png")
 	tt.Frame()
-	room := a.singleRef.Bounds(ctx)
+	room := a.singleRef.Bounds()
 	if room.W <= 0 || room.H <= 0 {
 		t.Fatalf("the single image view has no room: %v", room)
 	}
 	cx, cy := room.X+room.W/2, room.Y+room.H/2
 	view := singleViewNow(t, a)
 
-	if view.zoom != minSingleZoom || view.scroll.X != 0 || view.scroll.Y != 0 {
+	if view.zoom != minSingleZoom || view.scroll.X() != 0 || view.scroll.Y() != 0 {
 		t.Fatalf("the photo shows at %v scrolled to %v, want it fitting", view.zoom, view.scroll)
 	}
 	// Fitting, there is nowhere to scroll and no bar.
-	tt.Press(cx-100, cy-100)
-	tt.Move(cx-60, cy-60)
-	tt.Release(cx-60, cy-60)
-	if view.scroll.X != 0 || view.scroll.Y != 0 || view.scroll.MaxX != 0 || view.scroll.MaxY != 0 {
-		t.Errorf("a fitting photo scrolls to %v, with max %v/%v", view.scroll, view.scroll.MaxX, view.scroll.MaxY)
+	tt.Press(ui.Point{X: cx - 100, Y: cy - 100}, 0)
+	tt.MoveTo(ui.Point{X: cx - 60, Y: cy - 60})
+	tt.Release(ui.Point{X: cx - 60, Y: cy - 60})
+	if view.scroll.X() != 0 || view.scroll.Y() != 0 || view.scroll.MaxX() != 0 || view.scroll.MaxY() != 0 {
+		t.Errorf("a fitting photo scrolls to %v, with max %v/%v", view.scroll, view.scroll.MaxX(), view.scroll.MaxY())
 	}
 
 	// A notch zooms about the pointer: at the center the photo stays
 	// centered in its content.
-	tt.Wheel(cx, cy, 0, -1)
+	tt.Wheel(ui.Point{X: cx, Y: cy}, 0, -1, false, 0)
 	if view.zoom != singleZoomStep {
 		t.Fatalf("a notch zooms to %v, want %v", view.zoom, singleZoomStep)
 	}
 	cw, ch, _, _ := singleContentSize(a.singleSource(), view.zoom, room.W, room.H)
-	if want := (cw - room.W) / 2; view.scroll.X != want {
-		t.Errorf("zooming at the center scrolls to %v, want %v", view.scroll.X, want)
+	if want := (cw - room.W) / 2; view.scroll.X() != want {
+		t.Errorf("zooming at the center scrolls to %v, want %v", view.scroll.X(), want)
 	}
-	if want := (ch - room.H) / 2; view.scroll.Y != want {
-		t.Errorf("zooming at the center scrolls to %v, want %v", view.scroll.Y, want)
+	if want := (ch - room.H) / 2; view.scroll.Y() != want {
+		t.Errorf("zooming at the center scrolls to %v, want %v", view.scroll.Y(), want)
 	}
 	// The content exceeds the room, so its scroll bars show and scroll.
 	tt.Frame()
-	if view.scroll.MaxX <= 0 || view.scroll.MaxY <= 0 {
-		t.Fatalf("a zoomed photo does not overflow: max %v/%v", view.scroll.MaxX, view.scroll.MaxY)
+	if view.scroll.MaxX() <= 0 || view.scroll.MaxY() <= 0 {
+		t.Fatalf("a zoomed photo does not overflow: max %v/%v", view.scroll.MaxX(), view.scroll.MaxY())
 	}
-	tt.Move(room.X+room.W-6, cy)
-	if got := tt.Cursor(); got != ui.CursorDefault {
+	tt.MoveTo(ui.Point{X: room.X + room.W - 6, Y: cy})
+	if got := tt.Cursor(); got != style.CursorDefault {
 		t.Errorf("the scroll bar at the room's edge has cursor %v, want the default", got)
 	}
-	tt.Move(cx, cy)
+	tt.MoveTo(ui.Point{X: cx, Y: cy})
 
 	// Off center, the photo moves the other way so what showed under the
 	// pointer stays there, and a touchpad's scroll scrolls it.
-	x0 := view.scroll.X
-	tt.Wheel(cx+100, cy, 0, -1)
-	if view.scroll.X <= x0 {
-		t.Errorf("zooming right of the center scrolls to %v, want more than %v", view.scroll.X, x0)
+	x0 := view.scroll.X()
+	tt.Wheel(ui.Point{X: cx + 100, Y: cy}, 0, -1, false, 0)
+	if view.scroll.X() <= x0 {
+		t.Errorf("zooming right of the center scrolls to %v, want more than %v", view.scroll.X(), x0)
 	}
-	x0, y0 := view.scroll.X, view.scroll.Y
-	tt.Scroll(cx, cy, 0, 50)
-	if view.scroll.Y != y0+50 {
-		t.Errorf("a touchpad's scroll moves to %v, want %v", view.scroll.Y, y0+50)
+	x0, y0 := view.scroll.X(), view.scroll.Y()
+	tt.Scroll(ui.Point{X: cx, Y: cy}, 0, 50)
+	if view.scroll.Y() != y0+50 {
+		t.Errorf("a touchpad's scroll moves to %v, want %v", view.scroll.Y(), y0+50)
 	}
 
 	// A drag moves it, as far as its zoom leaves past the room's edges.
-	x0, y0 = view.scroll.X, view.scroll.Y
-	tt.Press(cx+20, cy+20)
-	tt.Move(cx-10, cy)
-	tt.Release(cx-10, cy)
-	if view.scroll.X != x0+30 || view.scroll.Y != y0+20 {
-		t.Errorf("dragging (-30, -20) scrolls to %v/%v, want %v/%v", view.scroll.X, view.scroll.Y, x0+30, y0+20)
+	x0, y0 = view.scroll.X(), view.scroll.Y()
+	tt.Press(ui.Point{X: cx + 20, Y: cy + 20}, 0)
+	tt.MoveTo(ui.Point{X: cx - 10, Y: cy})
+	tt.Release(ui.Point{X: cx - 10, Y: cy})
+	if view.scroll.X() != x0+30 || view.scroll.Y() != y0+20 {
+		t.Errorf("dragging (-30, -20) scrolls to %v/%v, want %v/%v", view.scroll.X(), view.scroll.Y(), x0+30, y0+20)
 	}
 
 	// A pinch zooms too, and the wheel stops at the limits.
 	zoom := view.zoom
-	tt.Pinch(cx, cy, 2)
+	tt.Pinch(ui.Point{X: cx, Y: cy}, 2)
 	if view.zoom <= zoom {
 		t.Errorf("a pinch left the zoom at %v", view.zoom)
 	}
 	for range 20 {
-		tt.Wheel(cx, cy, 0, -1)
+		tt.Wheel(ui.Point{X: cx, Y: cy}, 0, -1, false, 0)
 	}
 	if view.zoom != maxSingleZoom {
 		t.Errorf("zooming in ends at %v, want %v", view.zoom, maxSingleZoom)
 	}
 	for range 20 {
-		tt.Wheel(cx, cy, 0, 1)
+		tt.Wheel(ui.Point{X: cx, Y: cy}, 0, 1, false, 0)
 	}
-	if view.zoom != minSingleZoom || view.scroll.X != 0 || view.scroll.Y != 0 {
+	if view.zoom != minSingleZoom || view.scroll.X() != 0 || view.scroll.Y() != 0 {
 		t.Errorf("zooming out leaves %v scrolled to %v, want it fitting", view.zoom, view.scroll)
 	}
 
 	// A double click fits the photo again.
-	tt.Wheel(cx+80, cy+60, 0, -1)
+	tt.Wheel(ui.Point{X: cx + 80, Y: cy + 60}, 0, -1, false, 0)
 	if view.zoom == minSingleZoom {
 		t.Fatal("the wheel did not zoom the photo")
 	}
-	tt.ClickAt(cx, cy)
-	tt.ClickAt(cx, cy)
-	if view.zoom != minSingleZoom || view.scroll.X != 0 || view.scroll.Y != 0 {
+	doubleClick(tt, ui.Point{X: cx, Y: cy})
+	if view.zoom != minSingleZoom || view.scroll.X() != 0 || view.scroll.Y() != 0 {
 		t.Errorf("a double click leaves %v scrolled to %v, want it fitting", view.zoom, view.scroll)
 	}
 }
@@ -837,9 +909,9 @@ func TestSingleImageZoomResetsOnArrows(t *testing.T) {
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
 	writePNG(t, filepath.Join(root, "beta.png"), color.RGBA{G: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	openCell(t, tt, "alpha.png")
-	tt.Wheel(700, 400, 0, -1)
+	tt.Wheel(ui.Point{X: 700, Y: 400}, 0, -1, false, 0)
 	view := singleViewNow(t, a)
 	if view.zoom == minSingleZoom {
 		t.Fatal("the wheel did not zoom the photo")
@@ -849,7 +921,7 @@ func TestSingleImageZoomResetsOnArrows(t *testing.T) {
 	if a.single != 1 {
 		t.Fatalf("the right arrow shows image %d, want beta.png", a.single)
 	}
-	if got := singleViewNow(t, a); got.zoom != minSingleZoom || got.scroll.X != 0 || got.scroll.Y != 0 {
+	if got := singleViewNow(t, a); got.zoom != minSingleZoom || got.scroll.X() != 0 || got.scroll.Y() != 0 {
 		t.Errorf("another photo shows at %v scrolled to %v, want it fitting", got.zoom, got.scroll)
 	}
 }
@@ -859,11 +931,11 @@ func TestSingleImageKeepsZoomPerTag(t *testing.T) {
 	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
 	writePNG(t, filepath.Join(root, "beta.png"), color.RGBA{G: 255, A: 255})
 	a := syncApp(root)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	openCell(t, tt, "alpha.png")
-	tt.Wheel(700, 400, 0, -1)
+	tt.Wheel(ui.Point{X: 700, Y: 400}, 0, -1, false, 0)
 	view := singleViewNow(t, a)
-	zoom, scroll := view.zoom, view.scroll.X
+	zoom, scroll := view.zoom, view.scroll.X()
 	if zoom == minSingleZoom {
 		t.Fatal("the wheel did not zoom the photo")
 	}
@@ -875,8 +947,8 @@ func TestSingleImageKeepsZoomPerTag(t *testing.T) {
 	if err := tt.Click("Single image"); err != nil {
 		t.Fatal(err)
 	}
-	if got := singleViewNow(t, a); got.zoom != zoom || got.scroll.X != scroll {
-		t.Errorf("the photo shows at %v scrolled to %v again, want %v/%v", got.zoom, got.scroll.X, zoom, scroll)
+	if got := singleViewNow(t, a); got.zoom != zoom || got.scroll.X() != scroll {
+		t.Errorf("the photo shows at %v scrolled to %v again, want %v/%v", got.zoom, got.scroll.X(), zoom, scroll)
 	}
 
 	// Another photo opens as another tag, fitting on its own: the first
@@ -888,31 +960,29 @@ func TestSingleImageKeepsZoomPerTag(t *testing.T) {
 	if !ok {
 		t.Fatalf("the image cell is not shown: %q", tt.Texts())
 	}
-	x, y := cell.X+cell.W/2, cell.Y+cell.H/2
-	tt.ClickAt(x, y)
-	tt.ClickAt(x, y)
+	doubleClick(tt, cell.Center())
 	if a.single != 1 {
 		t.Fatalf("double clicking beta.png shows image %d, want 1", a.single)
 	}
 	if len(a.tagViews) != 2 {
 		t.Fatalf("%d tags for the two photos", len(a.tagViews))
 	}
-	if got := a.tagViews[0]; got.zoom != zoom || got.scroll.X != scroll {
-		t.Errorf("alpha.png kept at %v scrolled to %v, want %v/%v", got.zoom, got.scroll.X, zoom, scroll)
+	if got := a.tagViews[0]; got.zoom != zoom || got.scroll.X() != scroll {
+		t.Errorf("alpha.png kept at %v scrolled to %v, want %v/%v", got.zoom, got.scroll.X(), zoom, scroll)
 	}
-	if got := singleViewNow(t, a); got.zoom != minSingleZoom || got.scroll.X != 0 {
-		t.Errorf("beta.png shows at %v scrolled to %v, want it fitting", got.zoom, got.scroll.X)
+	if got := singleViewNow(t, a); got.zoom != minSingleZoom || got.scroll.X() != 0 {
+		t.Errorf("beta.png shows at %v scrolled to %v, want it fitting", got.zoom, got.scroll.X())
 	}
 
 	// Back to a tag, where its photo was is where it shows again.
-	tt.Wheel(700, 400, 0, -1)
-	tt.Wheel(700, 400, 0, -1)
+	tt.Wheel(ui.Point{X: 700, Y: 400}, 0, -1, false, 0)
+	tt.Wheel(ui.Point{X: 700, Y: 400}, 0, -1, false, 0)
 	betaZoom := singleViewNow(t, a).zoom
 	if err := tt.Click("alpha.png"); err != nil {
 		t.Fatal(err)
 	}
-	if got := singleViewNow(t, a); got.zoom != zoom || got.scroll.X != scroll {
-		t.Errorf("alpha.png shows at %v scrolled to %v again, want %v/%v", got.zoom, got.scroll.X, zoom, scroll)
+	if got := singleViewNow(t, a); got.zoom != zoom || got.scroll.X() != scroll {
+		t.Errorf("alpha.png shows at %v scrolled to %v again, want %v/%v", got.zoom, got.scroll.X(), zoom, scroll)
 	}
 	if err := tt.Click("beta.png"); err != nil {
 		t.Fatal(err)
@@ -942,8 +1012,9 @@ func TestSearchViewFindsImages(t *testing.T) {
 
 	a := syncApp(root)
 	gmbdAt(a, srv.URL)
-	a.searchQuery, a.searchScope = "beta", root
-	tt := ui.NewTester(a.view, 1000, 640)
+	a.setSearchQuery("beta")
+	a.setSearchScope(root)
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.Click("Search"); err != nil {
 		t.Fatal(err)
 	}
@@ -980,7 +1051,7 @@ func TestSearchViewPicksImageAsQuery(t *testing.T) {
 		return []string{image}, nil
 	}
 	a.showSearch()
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 
 	if _, ok := tt.Find("Search by image"); !ok {
 		t.Fatalf("the empty query shows %q, want the picture icon", tt.Texts())
@@ -1016,7 +1087,7 @@ func TestFolderImageMenuSearchesByImage(t *testing.T) {
 
 	a := syncApp(root)
 	a.searcher = searcher
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.RightClick("beach.png"); err != nil {
 		t.Fatal(err)
 	}
@@ -1057,10 +1128,10 @@ func TestSearchResultMenuSearchesByImage(t *testing.T) {
 
 	a := syncApp(root)
 	a.searcher = searcher
-	a.searchQuery = "beach"
+	a.setSearchQuery("beach")
 	a.showSearch()
 	a.runSearch()
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.RightClick("beach.png"); err != nil {
 		t.Fatal(err)
 	}
@@ -1092,12 +1163,12 @@ func TestSingleImageMenuSearchesByImage(t *testing.T) {
 
 	a := syncApp(root)
 	a.searcher = searcher
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	openCell(t, tt, "beach.png")
 	if a.mode != viewSingle {
 		t.Fatalf("opening beach.png shows view %d, want the single view", a.mode)
 	}
-	tt.RightClickAt(500, 400)
+	tt.RightClickAt(ui.Point{X: 500, Y: 400})
 	menu := tt.Menu()
 	if !slices.Contains(menu, "Search") {
 		t.Fatalf("the single view's menu is %q, want a Search item", menu)
@@ -1157,8 +1228,9 @@ func TestSearchViewLoadsMoreAtTheEnd(t *testing.T) {
 
 	a := syncApp(root)
 	gmbdAt(a, srv.URL)
-	a.searchQuery, a.searchScope = "pictures", root
-	tt := ui.NewTester(a.view, 1000, 640)
+	a.setSearchQuery("pictures")
+	a.setSearchScope(root)
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.Click("Search"); err != nil {
 		t.Fatal(err)
 	}
@@ -1176,8 +1248,8 @@ func TestSearchViewLoadsMoreAtTheEnd(t *testing.T) {
 	}
 
 	// Scrolling near the end asks for the page after it.
-	tt.Move(500, 400)
-	tt.Scroll(500, 400, 0, 10000)
+	tt.MoveTo(ui.Point{X: 500, Y: 400})
+	tt.Scroll(ui.Point{X: 500, Y: 400}, 0, 10000)
 	for range 10 {
 		tt.Frame()
 		if len(a.searchResults) > searchPageSize {
@@ -1189,7 +1261,7 @@ func TestSearchViewLoadsMoreAtTheEnd(t *testing.T) {
 	}
 
 	// The new end loads the rest.
-	a.searchScroll.Y = a.searchScroll.MaxY - a.cellHeight/2
+	a.searchScroll.ScrollTo(0, a.searchScroll.MaxY()-a.cellHeight/2)
 	for range 10 {
 		tt.Frame()
 		if len(a.searchResults) == total {
@@ -1220,10 +1292,10 @@ func TestSearchViewFillsAViewportWithoutScroll(t *testing.T) {
 	searcher := &pageSearcher{pages: pages, total: total}
 	a := syncApp(root)
 	a.searcher = searcher
-	a.searchQuery = "pictures"
-	a.mode = viewSearch
+	a.setSearchQuery("pictures")
+	a.setMode(viewSearch)
 	a.runSearch()
-	tt := ui.NewTester(a.view, 2000, 2000)
+	tt := newTester(t, a.view, 2000, 2000)
 	for range 10 {
 		tt.Frame()
 		if len(a.searchResults) == total {
@@ -1253,8 +1325,8 @@ func TestFoldersAndSearchKeepOwnState(t *testing.T) {
 	// Both views list images, each with the item it chose.
 	a := syncApp(root)
 	gmbdAt(a, srv.URL)
-	a.searchQuery = "beta"
-	tt := ui.NewTester(a.view, 1000, 640)
+	a.setSearchQuery("beta")
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.Click("alpha.png"); err != nil {
 		t.Fatal(err)
 	}
@@ -1315,8 +1387,8 @@ func TestSearchResultShowsItsFolderInTheFoldersView(t *testing.T) {
 
 	a := syncApp(root)
 	gmbdAt(a, srv.URL)
-	a.searchQuery = "beach"
-	tt := ui.NewTester(a.view, 1000, 640)
+	a.setSearchQuery("beach")
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.Click("Search"); err != nil {
 		t.Fatal(err)
 	}
@@ -1329,9 +1401,7 @@ func TestSearchResultShowsItsFolderInTheFoldersView(t *testing.T) {
 	if !ok {
 		t.Fatalf("the result is not shown: %q", tt.Texts())
 	}
-	x, y := cell.X+cell.W/2, cell.Y+cell.H/2
-	tt.ClickAt(x, y)
-	tt.ClickAt(x, y)
+	doubleClick(tt, cell.Center())
 	if a.mode != viewSingle {
 		t.Fatalf("double clicking a result shows view %d, want the single image", a.mode)
 	}
@@ -1388,8 +1458,8 @@ func TestFoldersViewChoosesTheResultItsFolderShows(t *testing.T) {
 	// The result is in the folder the folders view already shows.
 	a := syncApp(root)
 	gmbdAt(a, srv.URL)
-	a.searchQuery = "beta"
-	tt := ui.NewTester(a.view, 1000, 640)
+	a.setSearchQuery("beta")
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.Click("Search"); err != nil {
 		t.Fatal(err)
 	}
@@ -1400,9 +1470,7 @@ func TestFoldersViewChoosesTheResultItsFolderShows(t *testing.T) {
 	if !ok {
 		t.Fatalf("the result is not shown: %q", tt.Texts())
 	}
-	x, y := cell.X+cell.W/2, cell.Y+cell.H/2
-	tt.ClickAt(x, y)
-	tt.ClickAt(x, y)
+	doubleClick(tt, cell.Center())
 	if a.mode != viewSingle {
 		t.Fatalf("double clicking the result shows view %d, want the single image", a.mode)
 	}
@@ -1442,9 +1510,8 @@ func TestFoldersViewScrollsToTheResultItShows(t *testing.T) {
 
 	a := syncApp(root)
 	gmbdAt(a, srv.URL)
-	a.searchQuery = "far"
-	var ctx *ui.Context
-	tt := ui.NewTester(func(c *ui.Context) { ctx = c; a.view(c) }, 1000, 640)
+	a.setSearchQuery("far")
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.Click("Search"); err != nil {
 		t.Fatal(err)
 	}
@@ -1455,21 +1522,136 @@ func TestFoldersViewScrollsToTheResultItShows(t *testing.T) {
 	if !ok {
 		t.Fatalf("the result is not shown: %q", tt.Texts())
 	}
-	x, y := cell.X+cell.W/2, cell.Y+cell.H/2
-	tt.ClickAt(x, y)
-	tt.ClickAt(x, y)
+	doubleClick(tt, cell.Center())
 	if err := tt.Click("Folders"); err != nil {
 		t.Fatal(err)
 	}
 
 	// The image the folder shows at its end scrolled into view, rather
 	// than the folder's first images.
+	for range 5 {
+		tt.Frame()
+	}
 	if a.chosen != 45 {
 		t.Fatalf("the folders view chose item %d, want img45.png", a.chosen)
 	}
-	grid := a.grid.Handle.Bounds(ctx)
-	chosen := a.folderPick.handles[a.chosen].Bounds(ctx)
+	grid := a.gridEl.Bounds()
+	chosen := a.folderPick.handles[a.items[a.chosen].path].Bounds()
 	if chosen.H <= 0 || chosen.Y < grid.Y || chosen.Y+chosen.H > grid.Y+grid.H+1 {
 		t.Errorf("the chosen cell %v is not in the grid's view %v", chosen, grid)
+	}
+}
+
+// setResults makes the search view show results, as an answer does.
+func (a *app) setResults(results []searchResult, total int) {
+	a.searchResults = results
+	a.searchTotal = total
+	a.searchPick = newGridPick()
+	a.touchSearch()
+}
+
+// setSearchGroup switches the results between the grid and the rows
+// grouped by directory.
+func (a *app) setSearchGroup(on bool) {
+	a.searchGroup = on
+	a.searchGroupSig.Set(on)
+	if on {
+		a.rebuildSearchGroups()
+	}
+}
+
+// doubleClick clicks p twice, as the user opens an image with.
+func doubleClick(tt *ui.Tester, p ui.Point) {
+	tt.ClickAt(p)
+	tt.ClickCount(p, 2)
+}
+
+// clickWith clicks s with modifier keys held, as a Cmd-click or a
+// Shift-click does.
+func clickWith(t *testing.T, tt *ui.Tester, mods ui.Modifiers, s string) error {
+	t.Helper()
+	tt.HoldModifiers(mods)
+	defer tt.HoldModifiers(0)
+	return tt.Click(s)
+}
+
+// newTester runs the app's view in a window, and checks when the test
+// ends that the view neither read a signal where it would never update,
+// wrote one outside a handler, nor started an effect that follows
+// nothing.
+func newTester(t *testing.T, view func(), w, h float32) *ui.Tester {
+	t.Helper()
+	tt := ui.NewTester(view, w, h)
+	t.Cleanup(func() {
+		for _, u := range tt.Untracked() {
+			t.Errorf("the view reads a signal it does not follow, at %s", u)
+		}
+		for _, u := range tt.OwnedWrites() {
+			t.Errorf("the view writes a signal outside a handler, at %s", u)
+		}
+		for _, u := range tt.StaticEffects() {
+			t.Errorf("an effect follows nothing, at %s", u)
+		}
+	})
+	return tt
+}
+
+// The tree scrolls to the folder the folders view chose, so that a photo
+// opened elsewhere shows its place among the folders.
+func TestTreeScrollsToTheChosenFolder(t *testing.T) {
+	root := t.TempDir()
+	var dirs []string
+	cur := root
+	for i := range 30 {
+		cur = filepath.Join(cur, "d"+string(rune('a'+i%26))+string(rune('a'+i/26)))
+		if err := os.MkdirAll(cur, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, cur)
+	}
+	target := dirs[20]
+	writePNG(t, filepath.Join(target, "x.png"), color.RGBA{A: 255})
+	a := syncApp(root)
+	tt := newTester(t, a.view, 1000, 640)
+	a.selectDir(target)
+	for range 4 {
+		tt.Frame()
+	}
+	row, ok := tt.Find(rootName(target))
+	if !ok {
+		t.Fatalf("the tree does not show %q", rootName(target))
+	}
+	if row.Y < 0 || row.Y+row.H > 640 {
+		t.Errorf("the tree shows the folder at %v, outside the window", row)
+	}
+}
+
+// A tag kept where its photo was scrolled shows that part again when the
+// view comes back to it: the container showing the photo scrolls there.
+func TestSingleImageRestoresScrollOnReturn(t *testing.T) {
+	root := t.TempDir()
+	writePNG(t, filepath.Join(root, "alpha.png"), color.RGBA{R: 255, A: 255})
+	a := syncApp(root)
+	tt := newTester(t, a.view, 1000, 640)
+	openCell(t, tt, "alpha.png")
+	tt.Wheel(ui.Point{X: 700, Y: 400}, 0, -1, false, 0)
+	tt.Frame()
+	view := singleViewNow(t, a)
+	want := view.scroll.X()
+	if want == 0 {
+		t.Fatal("the wheel did not zoom and scroll the photo")
+	}
+
+	if err := tt.Click("Folders"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Single image"); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		tt.Frame()
+	}
+	if got := a.currentTagView().scroll.state.X(); got != want {
+		t.Errorf("the photo shows scrolled to %v again, want %v", got, want)
 	}
 }

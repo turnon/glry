@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/turnon/glry/embedding"
 	"github.com/turnon/glry/files"
@@ -67,13 +68,35 @@ const (
 )
 
 // photo is an image in the folder shown, with its thumbnail once decoded.
+// img follows the decoded picture, so that the cell showing it updates as
+// it lands; dims follows the picture's size, which the cell shows once it
+// is decoded; failed tells that it could not be decoded.
 type photo struct {
 	path, name string
 	size       int64
 	width      int
 	height     int
 	state      thumbState
-	img        ui.ImageSource
+	img        *ui.Signal[ui.ImageSource]
+	dims       *ui.Signal[[2]int]
+	failed     *ui.Signal[bool]
+}
+
+func newPhoto(path, name string, size int64) *photo {
+	return &photo{
+		path:   path,
+		name:   name,
+		size:   size,
+		img:    ui.NewSignal[ui.ImageSource](nil).OwnedWrite(),
+		dims:   ui.NewSignal([2]int{}).OwnedWrite(),
+		failed: ui.NewSignal(false).OwnedWrite(),
+	}
+}
+
+// setDimensions records the picture's size, telling the cells showing it.
+func (p *photo) setDimensions(width, height int) {
+	p.width, p.height = width, height
+	p.dims.Set([2]int{width, height})
 }
 
 // folderItem is an item of the folders view: a subfolder or an image of
@@ -84,9 +107,22 @@ type folderItem struct {
 	photo      *photo
 }
 
+// folderStatus is what the folders view shows: an error, a folder on its
+// way, an empty folder, or the folder's items.
+type folderStatus uint8
+
+const (
+	foldersError folderStatus = iota
+	foldersLoading
+	foldersEmpty
+	foldersGrid
+)
+
 // app is the viewer: a rail chooses between the folder's tree and images
-// and one image alone. Its fields are read and changed on the main thread,
-// except for state posted back through Window.Update.
+// and one image alone. The plain fields are the state the app reads and
+// changes on the main thread; the signals tell the retained view what
+// changed, and the widgets that edit a value hold it in signals of their
+// own. State posted back from goroutines goes through Window.Update.
 type app struct {
 	win *mygo.Window
 
@@ -97,40 +133,40 @@ type app struct {
 
 	// dirs caches each directory's subdirectories; a nil slice is a
 	// directory without any. dirsLoading keeps a directory from being
-	// scanned twice while it loads.
+	// scanned twice while it loads. treeOpen holds the folders showing
+	// their children, treeSel the folder chosen in the tree, and treeRev
+	// tells the tree that the cache changed.
 	dirs        map[string][]string
 	dirsLoading map[string]bool
-	tree        ui.OutlineState[string]
+	treeOpen    *ui.Set[string]
+	treeSel     *ui.Signal[string]
+	treeRev     *ui.Signal[int]
+	treeEl      *ui.TreeElement[string, string]
 	// nameWidths caches how wide a tree row's label draws, for the row
 	// width that lets the tree scroll sideways when one does not fit.
 	nameWidths map[string]float32
-	// treeRowW is the row width the tree last applied, so that the frame
-	// showing wider rows asks for another to measure them.
-	treeRowW float32
-	dirRow   int
 	// pendingTreePath is a folder the folders view chose, which the tree
-	// selects once its row is built. pendingPhotoPath is a photo the single
-	// image view was on, which the folders view shows with its folder and
-	// chooses among its items once they load. revealChosen is that item,
-	// which the grid scrolls into view, and revealLaid tells that the grid
-	// offered it the width it had before the folder loaded, so that the
-	// scroll waits for the width it has now.
+	// scrolls to once its row is built. pendingPhotoPath is a photo the
+	// single image view was on, which the folders view shows with its
+	// folder and chooses among its items once they load. revealChosen is
+	// that item, which the grid scrolls into view.
 	pendingTreePath  string
 	pendingPhotoPath string
 	revealChosen     int
-	revealLaid       bool
 
 	// items is the folders view's grid: the selected folder's
 	// subdirectories first, then its images. photos is those images
 	// alone, for the size tag. foldersGen tells the results of a folder
-	// left meanwhile to drop themselves.
+	// left meanwhile to drop themselves. foldersRev tells the view that
+	// the items, or how they load, changed.
 	items          []folderItem
 	photos         []*photo
 	thumbOrder     []*photo
 	foldersGen     uint64
 	foldersLoading bool
 	foldersErr     error
-	grid           ui.GridState
+	foldersRev     *ui.Signal[int]
+	gridEl         *ui.GridElement[folderItem, string]
 	chosen         int
 
 	// folderPick and searchPick hold each grid's choice of several items,
@@ -146,6 +182,7 @@ type app struct {
 	// singleImg is the photo's decoded bitmap, which singleGen tells the
 	// results of an image left meanwhile to drop.
 	mode          viewMode
+	modeSig       *ui.Signal[viewMode]
 	singlePhotos  []*photo
 	single        int
 	singleImg     ui.ImageSource
@@ -153,13 +190,18 @@ type app struct {
 	singlePath    string
 	singleErr     error
 	singleLoading bool
+	singleInfo    string
+	singleRev     *ui.Signal[int]
+	zoomSig       *ui.Signal[float32]
+	draggingSig   *ui.Signal[bool]
+	roomSig       *ui.Signal[int]
 
 	// tagViews is how the single image view shows the photo of each
 	// history tag, zoomed and scrolled, in step with history. singleRef is
 	// the room the photo has, and singleDragging tells that the pointer
 	// moves the photo, from singleFrom.
 	tagViews       []tagView
-	singleRef      ui.Handle
+	singleRef      ui.Element
 	singleDragging bool
 	singleFrom     ui.Point
 
@@ -180,9 +222,10 @@ type app struct {
 	// tagsRef measures, and tagShown the tag they last brought into view.
 	history    []string
 	tag        int
+	tagSig     *ui.Signal[int]
 	pendingTag int
-	tagScroll  ui.ScrollState
-	tagsRef    ui.Handle
+	tagScroll  *ui.ScrollState
+	tagsRef    ui.Element
 	tagShown   int
 
 	// searcher is the backend the search view asks: gmbd's HTTP service, the
@@ -194,7 +237,7 @@ type app struct {
 	// and searchGen tells the answer of a search run meanwhile to drop.
 	// searchingMore and searchedNoMore tell that another page is on its
 	// way and that the backend has no more. searchScroll keeps the results'
-	// place, and searchGrid and searchChosen are the grid and its choice.
+	// place, and searchChosen is the grid's choice.
 	searcher   searcher.Searcher
 	gmbdURL    string
 	sqlitePath string
@@ -206,6 +249,8 @@ type app struct {
 
 	searchQuery    string
 	searchScope    string
+	querySig       *ui.Signal[string]
+	scopeSig       *ui.Signal[string]
 	searchPage     int
 	searchResults  []searchResult
 	searchTotal    int
@@ -214,26 +259,28 @@ type app struct {
 	searchingMore  bool
 	searchedNoMore bool
 	searchGen      uint64
-	searchScroll   ui.ScrollState
-	searchAtY      float32 // the scroll offset loading more last considered
-	searchLaid     int     // len(searchResults) the grid last laid out, -1 before
-	searchGrid     ui.GridState
+	searchScroll   *ui.ScrollState
+	searchAtY      float32
+	searchRev      *ui.Signal[int]
 	searchChosen   int
+	searchGridEl   *ui.GridElement[searchResult, string]
 
 	// searchGroup tells that the results show grouped by directory. The
 	// groups hold each directory's loaded results, most matched first, and
 	// searchGroupFlat is those results in the order the rows show them.
 	// searchGroupRows keeps each directory's sideways place and the batch
-	// it shows, searchGroupList keeps the rows' place, and
-	// searchGroupChosen is the grouped image chosen. searchScoreAsc tells
-	// that a lower score matches better, as the sqlite way's distance does.
+	// it shows, and searchGroupChosen is the grouped image chosen.
+	// searchScoreAsc tells that a lower score matches better, as the
+	// sqlite way's distance does.
 	searchGroup       bool
+	searchGroupSig    *ui.Signal[bool]
 	searchScoreAsc    bool
-	searchGroups      []searchGroup
+	searchGroups      []*searchGroup
 	searchGroupFlat   []int
 	searchGroupChosen int
 	searchGroupRows   map[string]*searchDirRow
-	searchGroupList   ui.ListState
+	groupFit          int
+	groupListEl       ui.Element
 
 	// indexPath is the image or folder the last index added, indexCount how
 	// many images it handled, and indexTotal how many it has to handle.
@@ -250,31 +297,38 @@ type app struct {
 	indexRunning bool
 	indexErr     string
 	indexGen     uint64
+	indexRev     *ui.Signal[int]
 
 	// removePath is the image or folder the last Remove moved to the trash,
 	// removeRunning tells whether it is still going, and removeErr says why
 	// it stopped. removeGen tells the result of a removal started meanwhile
-	// to drop, and removePending the paths a frame still has to take out of
-	// the folders view and the tree.
+	// to drop.
 	removePath    string
 	removeRunning bool
 	removeErr     string
 	removeGen     uint64
-	removePending []removeTarget
+	removeRev     *ui.Signal[int]
 
 	// config is the config view's form, in config.json's shape, and
 	// configPath is where Save writes it. configErr says what Save could
 	// not read; configStatus says what Save did, and configStatusErr
-	// whether it failed.
+	// whether it failed. configRev tells the form that its backends
+	// changed, and the status signals what Save said.
 	config          configFile
 	configPath      string
 	configErr       string
 	configStatus    string
 	configStatusErr bool
+	configRev       *ui.Signal[int]
+	configErrSig    *ui.Signal[string]
+	configStatusSig *ui.Signal[string]
+	configFailedSig *ui.Signal[bool]
 
 	sidebarWidth float32
+	sidebarSig   *ui.Signal[float32]
 	cellWidth    float32
 	cellHeight   float32
+	cellSig      *ui.Signal[int]
 	thumbSlots   chan struct{}
 
 	// async runs slow work off the main thread. Tests make it run inline.
@@ -296,12 +350,14 @@ func newApp(root string) *app {
 		selected:          root,
 		dirs:              map[string][]string{},
 		dirsLoading:       map[string]bool{},
+		treeOpen:          ui.NewSet[string](),
+		treeSel:           ui.NewSignal(""),
+		treeRev:           ui.NewSignal(0),
 		nameWidths:        map[string]float32{},
-		treeRowW:          -1,
 		chosen:            -1,
 		revealChosen:      -1,
-		folderPick:        gridPick{pivot: -1},
-		searchPick:        gridPick{pivot: -1},
+		folderPick:        newGridPick(),
+		searchPick:        newGridPick(),
 		tag:               -1,
 		pendingTag:        -1,
 		tagShown:          -1,
@@ -309,11 +365,11 @@ func newApp(root string) *app {
 		sqlitePath:        defaultSQLitePath(),
 		embed:             embedding.Default(),
 		searchPage:        1,
-		searchLaid:        -1,
 		searchChosen:      -1,
 		searchGroupChosen: -1,
 		searchGroupRows:   map[string]*searchDirRow{},
 		sidebarWidth:      250,
+		groupFit:          1,
 		thumbSlots:        make(chan struct{}, 4),
 		trash:             mygo.Shell.TrashItem,
 		pickImage: func(parent *mygo.Window) ([]string, error) {
@@ -324,19 +380,64 @@ func newApp(root string) *app {
 				Filters: []mygo.FileFilter{{Name: "Images", Extensions: searcher.EmbeddingImageExtensions()}},
 			})
 		},
+		modeSig:         ui.NewSignal(viewFolders),
+		singleRev:       ui.NewSignal(0),
+		zoomSig:         ui.NewSignal(float32(minSingleZoom)),
+		draggingSig:     ui.NewSignal(false),
+		roomSig:         ui.NewSignal(0),
+		foldersRev:      ui.NewSignal(0),
+		searchRev:       ui.NewSignal(0),
+		indexRev:        ui.NewSignal(0),
+		removeRev:       ui.NewSignal(0),
+		configRev:       ui.NewSignal(0),
+		configErrSig:    ui.NewSignal(""),
+		configStatusSig: ui.NewSignal(""),
+		configFailedSig: ui.NewSignal(false),
+		sidebarSig:      ui.NewSignal(float32(250)),
+		cellSig:         ui.NewSignal(0),
+		tagScroll:       ui.NewScrollState(),
+		searchScroll:    ui.NewScrollState(),
+		searchGroupSig:  ui.NewSignal(false),
+		tagSig:          ui.NewSignal(-1),
 	}
 	a.setSearcher(d.searchWay)
 	a.setCellSize(d.cell)
 	a.config = defaultConfigFile()
 	a.async = func(fn func()) { go fn() }
+	a.treeSel.Set(root)
 	return a
+}
+
+func newGridPick() gridPick {
+	return gridPick{
+		selection: ui.NewSet[string](),
+		pivot:     -1,
+		handles:   map[string]ui.Element{},
+	}
+}
+
+// setMode shows another view.
+func (a *app) setMode(m viewMode) {
+	a.mode = m
+	a.modeSig.Set(m)
 }
 
 // setCellSize sets the size of a grid cell.
 func (a *app) setCellSize(size cellSize) {
 	a.cellWidth = size.width
 	a.cellHeight = size.height
+	a.cellSig.Update(func(int) int { return a.cellSig.Peek() + 1 })
 }
+
+// touchFolders tells the folders view that its items, or how they load,
+// changed.
+func (a *app) touchFolders() { a.foldersRev.Update(func(n int) int { return n + 1 }) }
+
+// touchSearch tells the search view that what it shows changed.
+func (a *app) touchSearch() { a.searchRev.Update(func(n int) int { return n + 1 }) }
+
+// touchSingle tells the single image view that what it shows changed.
+func (a *app) touchSingle() { a.singleRev.Update(func(n int) int { return n + 1 }) }
 
 // start loads the tree's root and its images. Call it once the window is
 // set, so that results from goroutines reach the main thread through it.
@@ -358,32 +459,25 @@ func (a *app) setRoot(dir string) {
 	}
 	a.root = dir
 	a.selected = dir
-	a.dirRow = 0
 	a.pendingTreePath = ""
 	a.dirs = map[string][]string{}
 	a.dirsLoading = map[string]bool{}
-	a.tree = ui.OutlineState[string]{}
-	a.tree.List.Selected = &a.dirRow
-	a.tree.List.Label = func(i int) string {
-		if i < 0 || i >= a.tree.Rows() {
-			return ""
-		}
-		return filepath.Base(a.tree.Item(i))
-	}
-	a.tree.Open.Add(dir)
-	a.tree.Generation = 1
+	a.treeOpen.Clear()
+	a.treeOpen.Add(dir)
+	a.treeSel.Set(dir)
+	a.treeRev.Update(func(n int) int { return n + 1 })
 	a.loadChildren(dir)
 	a.loadImages()
 }
 
-// children gives the outline a directory's subdirectories. A directory
-// not scanned yet shows an arrow, so it can be opened, and is scanned as
-// it opens.
+// children gives the tree a directory's subdirectories. A directory not
+// scanned yet shows an arrow, so it can be opened, and is scanned as it
+// opens.
 func (a *app) children(dir string) []string {
 	if kids, ok := a.dirs[dir]; ok {
 		return kids
 	}
-	if dir == a.root || a.tree.Open.Has(dir) {
+	if dir == a.root || a.treeOpen.PeekHas(dir) {
 		a.loadChildren(dir)
 		if kids, ok := a.dirs[dir]; ok {
 			return kids
@@ -407,9 +501,10 @@ func (a *app) loadChildren(dir string) {
 		a.post(func() {
 			delete(a.dirsLoading, dir)
 			a.dirs[dir] = kids
-			a.tree.Generation++
+			a.treeRev.Update(func(n int) int { return n + 1 })
 			if dir == a.selected {
 				a.buildFolderItems()
+				a.touchFolders()
 			}
 		})
 	})
@@ -420,7 +515,8 @@ func (a *app) selectDir(dir string) {
 	if dir == "" {
 		return
 	}
-	a.tree.Open.Add(dir)
+	a.treeOpen.Add(dir)
+	a.treeSel.Set(dir)
 	a.revealPath(dir)
 	if dir == a.selected {
 		return
@@ -430,10 +526,11 @@ func (a *app) selectDir(dir string) {
 }
 
 // revealPath opens dir's ancestors under the root and asks the tree to
-// select it once its row is built.
+// show it once its row is built.
 func (a *app) revealPath(dir string) {
 	a.pendingTreePath = dir
-	a.tree.Open.Add(a.root)
+	a.treeRev.Update(func(n int) int { return n + 1 })
+	a.treeOpen.Add(a.root)
 	if dir == a.root {
 		return
 	}
@@ -448,29 +545,35 @@ func (a *app) revealPath(dir string) {
 	parts := strings.Split(rel, string(filepath.Separator))
 	for _, part := range parts[:len(parts)-1] {
 		cur = filepath.Join(cur, part)
-		a.tree.Open.Add(cur)
+		a.treeOpen.Add(cur)
 		a.loadChildren(cur)
 	}
 }
 
-// applyPendingTreeSelection selects the folder the folders view chose, now that
-// the outline has built its rows.
-func (a *app) applyPendingTreeSelection(c *ui.Context) {
-	if a.pendingTreePath == "" {
-		return
-	}
-	for i := 0; i < a.tree.Rows(); i++ {
-		if a.tree.Item(i) != a.pendingTreePath {
-			continue
+// treeRowIndex is where dir shows among the tree's rows, from the folders
+// that are open, or -1 when it does not show.
+func (a *app) treeRowIndex(dir string) int {
+	i := 0
+	var walk func(items []string) bool
+	walk = func(items []string) bool {
+		for _, item := range items {
+			if item == dir {
+				return true
+			}
+			if a.treeOpen.PeekHas(item) {
+				i++
+				if walk(a.dirs[item]) {
+					return true
+				}
+			}
+			i++
 		}
-		a.pendingTreePath = ""
-		if a.dirRow != i {
-			a.dirRow = i
-			a.tree.List.ScrollIntoView(i)
-			c.Invalidate()
-		}
-		return
+		return false
 	}
+	if walk([]string{a.root}) {
+		return i
+	}
+	return -1
 }
 
 // loadImages scans the selected folder for subdirectories and images on a
@@ -482,12 +585,13 @@ func (a *app) loadImages() {
 	a.items = nil
 	a.photos = nil
 	a.thumbOrder = nil
-	a.grid = ui.GridState{}
 	a.chosen = -1
-	a.revealChosen, a.revealLaid = -1, false
-	a.folderPick = gridPick{pivot: -1}
+	a.revealChosen = -1
+	a.folderPick.selection.Clear()
+	a.folderPick.pivot = -1
 	a.foldersErr = nil
 	a.foldersLoading = dir != ""
+	a.touchFolders()
 	if dir == "" {
 		return
 	}
@@ -506,17 +610,18 @@ func (a *app) loadImages() {
 			a.foldersLoading = false
 			if err != nil {
 				a.foldersErr = err
+				a.touchFolders()
 				return
 			}
 			a.dirs[dir] = dirs
-			a.tree.Generation++
+			a.treeRev.Update(func(n int) int { return n + 1 })
 			a.photos = photos
 			a.buildFolderItems()
 			a.chosen = -1
 			if path := a.pendingPhotoPath; path != "" {
 				a.pendingPhotoPath = ""
 				if a.choosePhotoPath(path) {
-					a.revealChosen, a.revealLaid = a.chosen, false
+					a.revealChosen = a.chosen
 				}
 			}
 			j := a.pendingTag
@@ -537,6 +642,7 @@ func (a *app) loadImages() {
 					a.loadSingle()
 				}
 			}
+			a.touchFolders()
 		})
 	})
 }
@@ -545,7 +651,7 @@ func (a *app) loadImages() {
 func photoEntries(entries []files.Image) []*photo {
 	photos := make([]*photo, 0, len(entries))
 	for _, e := range entries {
-		photos = append(photos, &photo{path: e.Path, name: e.Name, size: e.Size})
+		photos = append(photos, newPhoto(e.Path, e.Name, e.Size))
 	}
 	return photos
 }
@@ -561,7 +667,6 @@ func (a *app) buildFolderItems() {
 	for _, p := range a.photos {
 		a.items = append(a.items, folderItem{path: p.path, name: p.name, photo: p})
 	}
-	a.folderPick.handles = make([]ui.Handle, len(a.items))
 	a.folderPick.built = a.folderPick.built[:0]
 }
 
@@ -605,14 +710,15 @@ func (a *app) requestThumb(valid func() bool, p *photo) {
 			if err != nil {
 				log.Printf("decoding %s: %v", path, err)
 				p.state = thumbFailed
+				p.failed.Set(true)
 				return
 			}
 			p.state = thumbReady
-			p.width, p.height = width, height
+			p.setDimensions(width, height)
 			if svg != nil {
-				p.img = svg
+				p.img.Set(svg)
 			} else if img != nil {
-				p.img = ui.NewBitmap(img)
+				p.img.Set(ui.NewBitmap(img))
 			}
 			a.rememberThumb(p)
 		})
@@ -631,39 +737,46 @@ func (a *app) rememberThumb(p *photo) {
 	a.thumbOrder[0] = nil
 	a.thumbOrder = a.thumbOrder[1:]
 	if old != p {
-		old.img = nil
+		old.img.Set(nil)
+		old.failed.Set(false)
 		old.state = thumbIdle
 	}
 }
 
 // view builds the window: the rail that chooses the view, and beside it
 // the folders view, the search, one image alone, or the config.
-func (a *app) view(c *ui.Context) {
-	a.applyRemoved()
-	ui.Row(c).Fill().Children(func() {
-		a.rail(c)
-		ui.Divider(c)
-		switch a.mode {
-		case viewSearch:
-			a.searchView(c)
-		case viewSingle:
-			a.singleView(c)
-		case viewConfig:
-			a.configView(c)
-		default:
-			ui.Split(c, &a.sidebarWidth, func() { a.sidebar(c) }, func() { a.folders(c) }).Fill().SplitReset(250)
-		}
+func (a *app) view() {
+	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		a.rail()
+		ui.Divider()
+		ui.DynamicOn(a.modeSig.Get, func(m viewMode) {
+			switch m {
+			case viewSearch:
+				a.searchView()
+			case viewSingle:
+				a.singleView()
+			case viewConfig:
+				a.configView()
+			default:
+				a.foldersSplit()
+			}
+		})
 	})
 }
 
+// foldersSplit shows the folder tree beside the selected folder's items.
+func (a *app) foldersSplit() {
+	ui.Split(a.sidebarSig, func() { a.sidebar() }, func() { a.folders() }).Reset(250).
+		Style(s.Width(s.Fill), s.Height(s.Fill))
+}
+
 // rail is the narrow bar of icons that chooses what the window shows.
-func (a *app) rail(c *ui.Context) {
-	t := c.Theme()
-	ui.Column(c).Width(railWidth).FillHeight().Padding(8, 0).Gap(6).AlignItems(ui.Center).Background(t.Background).Children(func() {
-		a.railButton(c, "Folders", "Show folders and their images", treeIcon, a.mode == viewFolders, a.showFolders)
-		a.railButton(c, "Search", "Search the folder's images", searchIcon, a.mode == viewSearch, a.showSearch)
-		a.railButton(c, "Single image", "Show one image at a time", eyeIcon, a.mode == viewSingle, a.showSingle)
-		a.railButton(c, "Config", "Edit the config", configIcon, a.mode == viewConfig, a.showConfig)
+func (a *app) rail() {
+	ui.Column().Style(s.Width(railWidth), s.Height(s.Fill), s.Padding(8, 0), s.Gap(6), s.Align(s.Center), s.Background(s.Palette.Background)).Children(func() {
+		a.railButton("Folders", "Show folders and their images", treeIcon, viewFolders, a.showFolders)
+		a.railButton("Search", "Search the folder's images", searchIcon, viewSearch, a.showSearch)
+		a.railButton("Single image", "Show one image at a time", eyeIcon, viewSingle, a.showSingle)
+		a.railButton("Config", "Edit the config", configIcon, viewConfig, a.showConfig)
 	})
 }
 
@@ -671,23 +784,32 @@ func (a *app) rail(c *ui.Context) {
 // one showing. A button of the rail has no face of its own, so that the
 // rail is its icons and the view showing; it takes the theme's face only
 // under the pointer.
-func (a *app) railButton(c *ui.Context, label, tooltip string, icon *ui.SVG, active bool, onClick func()) {
-	t := c.Theme()
-	btn := ui.ButtonBase(c).Label(label).Tooltip(tooltip).Size(32, 32).
-		Radius(t.Radius).OnClick(onClick)
+func (a *app) railButton(label, tooltip string, icon *ui.SVG, mode viewMode, onClick func()) {
+	btn := ui.ButtonBase().Label(label).Tooltip(tooltip).
+		Style(s.Width(32), s.Height(32), s.Radius(themeRadius()),
+			s.Hover(s.Background(s.Palette.SurfaceHover)),
+			s.Pressed(s.Background(s.Palette.SurfacePressed)),
+			s.Dynamic(func() s.Attr {
+				if a.modeSig.Get() == mode {
+					return s.Attr{}
+				}
+				return s.TextColor(s.Palette.TextMuted)
+			})).
+		Selected(func() bool { return a.modeSig.Get() == mode }).
+		OnClick(onClick)
 	btn.Children(func() {
-		ui.Icon(c, icon).Size(18, 18)
+		ui.Icon(icon).Style(s.Width(18), s.Height(18))
 	})
-	btn.Selected(active)
-	if !active {
-		btn.TextColor(t.TextMuted)
-		switch {
-		case btn.Pressed():
-			btn.Background(t.SurfacePressed)
-		case btn.Hovered():
-			btn.Background(t.SurfaceHover)
-		}
-	}
+}
+
+// themeRadius is the theme's radius for the built-in controls, read once.
+func themeRadius() float32 {
+	return ui.Untrack(func() float32 { return ui.Current().Theme().Radius })
+}
+
+// themeSpace is n units of the theme's spacing, read once.
+func themeSpace(n float32) float32 {
+	return ui.Untrack(func() float32 { return ui.Current().Theme().Space(n) })
 }
 
 // rootName is the name a directory shows by: its last element, or itself

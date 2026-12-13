@@ -29,7 +29,7 @@ func hoverBackend(t *testing.T, tt *ui.Tester, s string) {
 	if !ok {
 		t.Fatalf("the config form does not show %q", s)
 	}
-	tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	tt.MoveTo(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
 }
 
 func TestLoadConfigCreatesDefaultFile(t *testing.T) {
@@ -413,7 +413,7 @@ func TestConfigViewEditsTheForm(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	a.loadSettings(path)
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 600)
+	tt := newTester(t, a.view, 900, 600)
 	for _, text := range []string{"Cell", "Search", "Database", "Embedding", "Width", "Height", "Way:", "URL:", "Model:", "Dimensions:", "gmbd", "sqlite", "postgresql", "DSN:", "Path:", "Add backend", "Save"} {
 		if !tt.HasText(text) {
 			t.Errorf("the config form does not show %q: %q", text, tt.Texts())
@@ -487,7 +487,7 @@ func TestConfigChoosesABackendByRadio(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	a.loadSettings(path)
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 900)
+	tt := newTester(t, a.view, 900, 900)
 	if err := tt.Click("Use backend 2 (sqlite)"); err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +523,7 @@ func TestConfigAddsAndRemovesBackends(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	a.loadSettings(path)
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 1600)
+	tt := newTester(t, a.view, 900, 1600)
 
 	if err := tt.Click("Add backend"); err != nil {
 		t.Fatal(err)
@@ -585,7 +585,7 @@ func TestConfigShowsDSNForPostgresqlBackends(t *testing.T) {
 	a := syncApp(t.TempDir())
 	a.loadSettings(filepath.Join(t.TempDir(), "config.json"))
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 1600)
+	tt := newTester(t, a.view, 900, 1600)
 
 	if _, ok := tt.Find("DSN:"); !ok {
 		t.Fatalf("the postgresql backend shows no DSN field: %q", tt.Texts())
@@ -660,7 +660,7 @@ func TestConfigEditsSQLitePath(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	a.loadSettings(path)
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 900)
+	tt := newTester(t, a.view, 900, 900)
 	if err := tt.Click("Use backend 2 (sqlite)"); err != nil {
 		t.Fatal(err)
 	}
@@ -698,7 +698,7 @@ func TestConfigEditsBackendDimensions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	a.loadSettings(path)
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 900)
+	tt := newTester(t, a.view, 900, 900)
 	if err := tt.Click("Dimensions:"); err != nil {
 		t.Fatal(err)
 	}
@@ -730,10 +730,10 @@ func TestConfigInputWidths(t *testing.T) {
 	a := syncApp(t.TempDir())
 	a.loadSettings(filepath.Join(t.TempDir(), "config.json"))
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 900)
+	tt := newTester(t, a.view, 900, 1400)
 	for _, tc := range []struct {
 		name  string
-		role  ui.Role
+		role  ui.AccessRole
 		width float32
 	}{
 		{"Width", ui.RoleTextField, 100},
@@ -771,14 +771,14 @@ func TestConfigSectionsHighlightOnHover(t *testing.T) {
 	a := syncApp(t.TempDir())
 	a.loadSettings(filepath.Join(t.TempDir(), "config.json"))
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 600)
+	tt := newTester(t, a.view, 900, 600)
 	section, ok := tt.Find("Cell")
 	if !ok {
 		t.Fatal("the config form does not show the Cell section")
 	}
 	x, y := int(section.X+3), int(section.Y+3)
 	plain := tt.Image().RGBAAt(x, y)
-	tt.Move(section.X+section.W/2, section.Y+section.H/2)
+	tt.MoveTo(ui.Point{X: section.X + section.W/2, Y: section.Y + section.H/2})
 	hovered := tt.Image().RGBAAt(x, y)
 	if hovered == plain {
 		t.Errorf("the section stays %v under the pointer", plain)
@@ -791,7 +791,7 @@ func TestConfigBackendsHighlightOnHover(t *testing.T) {
 	a := syncApp(t.TempDir())
 	a.loadSettings(filepath.Join(t.TempDir(), "config.json"))
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 900)
+	tt := newTester(t, a.view, 900, 900)
 	gmbd, ok := tt.Find("gmbd")
 	if !ok {
 		t.Fatal("the config form does not show the gmbd backend")
@@ -802,10 +802,10 @@ func TestConfigBackendsHighlightOnHover(t *testing.T) {
 	}
 	// A point in the gmbd row, clear of its controls.
 	x, y := int(gmbd.X+gmbd.W+60), int(gmbd.Y+gmbd.H/2)
-	tt.Move(postgres.X+postgres.W+60, postgres.Y+postgres.H/2)
+	tt.MoveTo(ui.Point{X: postgres.X + postgres.W + 60, Y: postgres.Y + postgres.H/2})
 	plain := tt.Image().RGBAAt(x, y)
 	before, _ := tt.Find("gmbd")
-	tt.Move(float32(x), float32(y))
+	tt.MoveTo(ui.Point{X: float32(x), Y: float32(y)})
 	hovered := tt.Image().RGBAAt(x, y)
 	if hovered == plain {
 		t.Errorf("the backend stays %v under the pointer", plain)
@@ -823,7 +823,7 @@ func TestConfigRemoveShowsOnHover(t *testing.T) {
 	a := syncApp(t.TempDir())
 	a.loadSettings(filepath.Join(t.TempDir(), "config.json"))
 	a.showConfig()
-	tt := ui.NewTester(a.view, 900, 900)
+	tt := newTester(t, a.view, 900, 900)
 
 	if _, ok := tt.Find("Remove backend 1 (gmbd)"); ok {
 		t.Fatal("the backend shows its remove bin without the pointer")

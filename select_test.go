@@ -18,7 +18,7 @@ func gridItems(t *testing.T, names ...string) (*app, *ui.Tester) {
 		writePNG(t, filepath.Join(root, name), indexColor(i+1))
 	}
 	a := syncApp(root)
-	return a, ui.NewTester(a.view, 1000, 640)
+	return a, newTester(t, a.view, 1000, 640)
 }
 
 // labelCenter returns the middle of the text s, as the last frame shows it.
@@ -34,7 +34,7 @@ func labelCenter(t *testing.T, tt *ui.Tester, s string) (float32, float32) {
 func TestCmdClickChoosesSeveralImages(t *testing.T) {
 	a, tt := gridItems(t, "alpha.png", "beta.png", "gamma.png")
 	for _, name := range []string{"alpha.png", "gamma.png"} {
-		if err := tt.ClickWith(ui.Cmd, name); err != nil {
+		if err := clickWith(t, tt, ui.Cmd, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -51,7 +51,7 @@ func TestShiftClickChoosesTheRange(t *testing.T) {
 	if err := tt.Click("alpha.png"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.ClickWith(ui.Shift, "gamma.png"); err != nil {
+	if err := clickWith(t, tt, ui.Shift, "gamma.png"); err != nil {
 		t.Fatal(err)
 	}
 	if a.folderPick.selection.Len() != 3 {
@@ -68,9 +68,9 @@ func TestDragChoosesTheImagesInItsRectangle(t *testing.T) {
 	a, tt := gridItems(t, "alpha.png", "beta.png", "gamma.png")
 	x, y := labelCenter(t, tt, "alpha.png")
 	to, _ := labelCenter(t, tt, "gamma.png")
-	tt.Press(x, y)
-	tt.Move(to, y+8)
-	tt.Release(to, y+8)
+	tt.Press(ui.Point{X: x, Y: y}, 0)
+	tt.MoveTo(ui.Point{X: to, Y: y + 8})
+	tt.Release(ui.Point{X: to, Y: y + 8})
 	if a.folderPick.selection.Len() != 3 {
 		t.Fatalf("the drag chose %d images, want 3", a.folderPick.selection.Len())
 	}
@@ -94,9 +94,9 @@ func TestIndexAppliesToTheChosenImages(t *testing.T) {
 	a := syncApp(root)
 	sqliteAt(a, dbPath)
 	a.embed.SetURL(srv.URL)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	for _, name := range []string{"alpha.png", "beach.png"} {
-		if err := tt.ClickWith(ui.Cmd, name); err != nil {
+		if err := clickWith(t, tt, ui.Cmd, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -133,11 +133,11 @@ func TestIndexMenuOfAnUnchosenImageIndexesItAlone(t *testing.T) {
 	a := syncApp(root)
 	sqliteAt(a, dbPath)
 	a.embed.SetURL(srv.URL)
-	tt := ui.NewTester(a.view, 1000, 640)
-	if err := tt.ClickWith(ui.Cmd, "alpha.png"); err != nil {
+	tt := newTester(t, a.view, 1000, 640)
+	if err := clickWith(t, tt, ui.Cmd, "alpha.png"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.ClickWith(ui.Cmd, "beach.png"); err != nil {
+	if err := clickWith(t, tt, ui.Cmd, "beach.png"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.RightClick("sunset.png"); err != nil {
@@ -165,9 +165,9 @@ func TestDragFromEmptySpaceChoosesTheImagesInItsRectangle(t *testing.T) {
 	x, y := labelCenter(t, tt, "alpha.png")
 	to, _ := labelCenter(t, tt, "gamma.png")
 	// From below the row of images, up across all three.
-	tt.Press(x, y+120)
-	tt.Move(to, y)
-	tt.Release(to, y)
+	tt.Press(ui.Point{X: x, Y: y + 120}, 0)
+	tt.MoveTo(ui.Point{X: to, Y: y})
+	tt.Release(ui.Point{X: to, Y: y})
 	if a.folderPick.selection.Len() != 3 {
 		t.Fatalf("the drag from empty space chose %d images, want 3", a.folderPick.selection.Len())
 	}
@@ -176,7 +176,7 @@ func TestDragFromEmptySpaceChoosesTheImagesInItsRectangle(t *testing.T) {
 func TestOpenMenuOpensTheChosenImages(t *testing.T) {
 	a, tt := gridItems(t, "alpha.png", "beta.png", "gamma.png")
 	for _, name := range []string{"alpha.png", "gamma.png"} {
-		if err := tt.ClickWith(ui.Cmd, name); err != nil {
+		if err := clickWith(t, tt, ui.Cmd, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -240,14 +240,12 @@ func searchGridItems(t *testing.T, names ...string) (*app, *ui.Tester) {
 	for i, name := range names {
 		path := filepath.Join(root, name)
 		writePNG(t, path, indexColor(i+1))
-		results[i] = searchResult{photo: &photo{path: path, name: name}, score: float64(len(names)-i) / 10}
+		results[i] = searchResult{photo: newPhoto(path, name, 0), score: float64(len(names)-i) / 10}
 	}
 	a := syncApp(root)
-	a.mode = viewSearch
-	a.searchResults = results
-	a.searchTotal = len(results)
-	a.searchPick = gridPick{pivot: -1, handles: make([]ui.Handle, len(results))}
-	tt := ui.NewTester(a.view, 1000, 640)
+	a.setMode(viewSearch)
+	a.setResults(results, len(results))
+	tt := newTester(t, a.view, 1000, 640)
 	tt.Frame()
 	return a, tt
 }
@@ -255,7 +253,7 @@ func searchGridItems(t *testing.T, names ...string) (*app, *ui.Tester) {
 func TestCmdClickChoosesSeveralSearchResults(t *testing.T) {
 	a, tt := searchGridItems(t, "alpha.png", "beta.png", "gamma.png")
 	for _, name := range []string{"alpha.png", "gamma.png"} {
-		if err := tt.ClickWith(ui.Cmd, name); err != nil {
+		if err := clickWith(t, tt, ui.Cmd, name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -272,9 +270,9 @@ func TestDragChoosesTheSearchResultsInItsRectangle(t *testing.T) {
 	a, tt := searchGridItems(t, "alpha.png", "beta.png", "gamma.png")
 	x, y := labelCenter(t, tt, "alpha.png")
 	to, _ := labelCenter(t, tt, "gamma.png")
-	tt.Press(x, y)
-	tt.Move(to, y+8)
-	tt.Release(to, y+8)
+	tt.Press(ui.Point{X: x, Y: y}, 0)
+	tt.MoveTo(ui.Point{X: to, Y: y + 8})
+	tt.Release(ui.Point{X: to, Y: y + 8})
 	if a.searchPick.selection.Len() != 3 {
 		t.Fatalf("the drag chose %d results, want 3", a.searchPick.selection.Len())
 	}
@@ -283,7 +281,7 @@ func TestDragChoosesTheSearchResultsInItsRectangle(t *testing.T) {
 func TestOpenMenuOpensTheChosenSearchResults(t *testing.T) {
 	a, tt := searchGridItems(t, "alpha.png", "beta.png", "gamma.png")
 	for _, name := range []string{"alpha.png", "gamma.png"} {
-		if err := tt.ClickWith(ui.Cmd, name); err != nil {
+		if err := clickWith(t, tt, ui.Cmd, name); err != nil {
 			t.Fatal(err)
 		}
 	}

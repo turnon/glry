@@ -17,7 +17,7 @@ func galleryRightClick(t *testing.T, a *app, tt *ui.Tester, name string) {
 		if info.Name != name || info.Bounds.X < a.sidebarWidth {
 			continue
 		}
-		tt.RightClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+		tt.RightClickAt(ui.Point{X: info.Bounds.X + info.Bounds.W/2, Y: info.Bounds.Y + info.Bounds.H/2})
 		return
 	}
 	t.Fatalf("the folders view does not show %q: %q", name, tt.Texts())
@@ -104,7 +104,7 @@ func TestRemoveFromAppImageMenu(t *testing.T) {
 	sqliteAt(a, dbPath)
 	var trashed []string
 	trashForTest(a, &trashed)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.RightClick("alpha.png"); err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestRemoveFromAppFolderTreeMenu(t *testing.T) {
 	sqliteAt(a, dbPath)
 	var trashed []string
 	trashForTest(a, &trashed)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	if err := tt.RightClick("Trips"); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestRemoveFromAppGalleryFolderMenu(t *testing.T) {
 	sqliteAt(a, dbPath)
 	var trashed []string
 	trashForTest(a, &trashed)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	galleryRightClick(t, a, tt, "Trips")
 	if menu := tt.Menu(); !slices.Contains(menu, "Remove") {
 		t.Fatalf("the gallery folder's menu is %q, want a Remove item", menu)
@@ -243,9 +243,9 @@ func TestRemoveAppliesToTheChosenImages(t *testing.T) {
 	sqliteAt(a, dbPath)
 	var trashed []string
 	trashForTest(a, &trashed)
-	tt := ui.NewTester(a.view, 1000, 640)
+	tt := newTester(t, a.view, 1000, 640)
 	for _, name := range []string{"alpha.png", "beach.png"} {
-		if err := tt.ClickWith(ui.Cmd, name); err != nil {
+		if err := clickWith(t, tt, ui.Cmd, name); err != nil {
 			t.Fatal(err)
 		}
 	}
