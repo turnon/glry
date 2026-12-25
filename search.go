@@ -436,7 +436,7 @@ func (a *app) searchResultCell(gen uint64, m gridModel, result searchResult, wid
 			})
 		})
 		if showMeta {
-			ui.Text(fmt.Sprintf("%.3f", result.score)).
+			ui.Textf("%.3f", result.score).
 				Style(s.FontSize(10), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), s.TextAlign(s.Center))
 		}
 		if showName {
