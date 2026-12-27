@@ -20,6 +20,12 @@ import (
 	"github.com/turnon/glry/searcher"
 )
 
+// TestMain keeps the tests' files in ~/.glry_test rather than ~/.glry.
+func TestMain(m *testing.M) {
+	glryDirName = ".glry_test"
+	os.Exit(m.Run())
+}
+
 // syncApp makes the app do its file work inline, as a test can wait for.
 func syncApp(root string) *app {
 	a := newApp(root)

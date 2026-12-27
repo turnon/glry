@@ -287,13 +287,17 @@ func formatPixels(v float32) string {
 	return strconv.FormatFloat(float64(v), 'f', -1, 32) + "px"
 }
 
+// glryDirName is the folder glry keeps its files in under the user's home.
+// Tests point it at .glry_test so they leave the real one alone.
+var glryDirName = ".glry"
+
 // glryDir is where the app keeps its files: ~/.glry.
 func glryDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return ".glry"
+		return glryDirName
 	}
-	return filepath.Join(home, ".glry")
+	return filepath.Join(home, glryDirName)
 }
 
 // configPath is ~/.glry/config.json.
