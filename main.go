@@ -907,7 +907,14 @@ func main() {
 	}
 	a := newApp(defaultRoot())
 	a.loadSettings(configPath())
+	mbdx := startMBDXForEmbedding(a.embed.Config())
+	if mbdx != nil {
+		defer mbdx.Stop()
+	}
 	mygo.App.WhenReady(func() {
+		if mbdx != nil {
+			mygo.App.OnQuit(mbdx.Stop)
+		}
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     "glry",
 			Width:     1040,
