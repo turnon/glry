@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/turnon/glry/embedding"
 	"github.com/turnon/glry/searcher"
 )
 
@@ -1659,5 +1660,27 @@ func TestSingleImageRestoresScrollOnReturn(t *testing.T) {
 	}
 	if got := a.currentTagView().scroll.state.X(); got != want {
 		t.Errorf("the photo shows scrolled to %v again, want %v", got, want)
+	}
+}
+
+func TestSearchShowsEmbeddingDownloadProgress(t *testing.T) {
+	root := t.TempDir()
+	a := syncApp(root)
+	a.embedStatus = func() embedding.ServiceStatus {
+		return embedding.ServiceStatus{
+			Service:  "mbdx",
+			Progress: "model.safetensors 45% 1.20G/2.75G",
+			Starting: true,
+		}
+	}
+	a.searchLoading = true
+	a.searchErr = ""
+	a.touchSearch()
+	tt := newTester(t, a.searchView, 800, 600)
+	if !tt.HasText("Downloading the embedding model…") {
+		t.Errorf("the search page shows %q, want the model download title", tt.Texts())
+	}
+	if !tt.HasText("model.safetensors 45% 1.20G/2.75G") {
+		t.Errorf("the search page shows %q, want the model download progress", tt.Texts())
 	}
 }

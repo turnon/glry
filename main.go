@@ -244,8 +244,10 @@ type app struct {
 	pgDSN      string
 
 	// embed is the chosen backend's service: it embeds a search query or
-	// the images the sqlite and postgresql ways index.
-	embed embedding.Embedding
+	// the images the sqlite and postgresql ways index. embedStatus reports
+	// a local service glry started as it starts or downloads its model.
+	embed       embedding.Embedding
+	embedStatus func() embedding.ServiceStatus
 
 	searchQuery    string
 	searchScope    string
@@ -907,13 +909,18 @@ func main() {
 	}
 	a := newApp(defaultRoot())
 	a.loadSettings(configPath())
-	mbdx := startMBDXForEmbedding(a.embed.Config())
-	if mbdx != nil {
-		defer mbdx.Stop()
+	service, serviceURL := embedding.StartServiceWithURL(a.embed.Config())
+	if serviceURL != "" {
+		a.embed.SetURL(serviceURL)
+	}
+	if service != nil {
+		a.embedStatus = service.Status
+		service.SetOnChange(func() { a.post(a.touchSearch) })
+		defer service.Stop()
 	}
 	mygo.App.WhenReady(func() {
-		if mbdx != nil {
-			mygo.App.OnQuit(mbdx.Stop)
+		if service != nil {
+			mygo.App.OnQuit(service.Stop)
 		}
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     "glry",

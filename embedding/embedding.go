@@ -13,6 +13,9 @@ import (
 )
 
 const (
+	// defaultPort is the port Ollama and mbdx listen on unless configured
+	// otherwise.
+	defaultPort = 11434
 	// defaultURL is the embedding service the app asks unless configured
 	// otherwise.
 	defaultURL = "http://localhost:11434/api/embed"
@@ -184,6 +187,11 @@ type embedResponse struct {
 // per input.
 func (e *Embedding) embed(input any) ([][]float32, error) {
 	endpoint := e.URL()
+	if p := activeProcessFor(endpoint); p != nil {
+		if !p.waitReady() {
+			return nil, fmt.Errorf("the embedding service stopped before it was ready: %s", p.failure())
+		}
+	}
 	body, err := json.Marshal(embedRequest{
 		Model:      e.Model(),
 		Input:      input,

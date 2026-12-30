@@ -33,6 +33,8 @@ type searchKey struct {
 	status searchStatus
 	cells  int
 	group  bool
+	title  string
+	detail string
 }
 
 // searchStatus is what the search view shows below its header.
@@ -269,15 +271,19 @@ func (a *app) searchStatusNow() searchStatus {
 func (a *app) searchResultsArea() {
 	status := ui.NewMemoFunc(func() searchStatus { return a.searchStatusNow() }, nil)
 	ui.DynamicOn(func() searchKey {
-		return searchKey{
+		k := searchKey{
 			status: status.Get(),
 			cells:  a.cellSig.Get(),
 			group:  a.searchGroupSig.Get(),
 		}
+		if k.status == searching {
+			k.title, k.detail = a.searchingMessage()
+		}
+		return k
 	}, func(k searchKey) {
 		switch k.status {
 		case searching:
-			a.gridMessage("Searching…", "", true)
+			a.gridMessage(k.title, k.detail, true)
 		case searchFailed:
 			a.gridMessage("Can't search", a.searchErr, false)
 		case searchIdle:
@@ -295,6 +301,25 @@ func (a *app) searchResultsArea() {
 			a.searchGrid()
 		}
 	})
+}
+
+// searchingMessage says what the results area shows while a search runs: the
+// embedding service's start or model download progress when glry started a
+// local service that is not ready yet, else that it is searching.
+func (a *app) searchingMessage() (title, detail string) {
+	if a.embedStatus != nil {
+		st := a.embedStatus()
+		if st.Starting {
+			if st.Service == "mbdx" {
+				if st.Progress != "" {
+					return "Downloading the embedding model…", st.Progress
+				}
+				return "Preparing the embedding model…", "Starting mbdx…"
+			}
+			return "Starting the embedding service…", st.Progress
+		}
+	}
+	return "Searching…", ""
 }
 
 // searchGrid shows the results as a grid.
